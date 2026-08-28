@@ -20,13 +20,14 @@ from azure.identity import (
     DefaultAzureCredential,
     get_bearer_token_provider,
 )
-from openai import AzureOpenAI
+from openai import AzureOpenAI, OpenAI
 
 from .errors import AuthError, GenerationError
 
 log = logging.getLogger(__name__)
 
 _AOAI_SCOPE = "https://cognitiveservices.azure.com/.default"
+_FOUNDRY_SCOPE = "https://ai.azure.com/.default"
 
 
 def _require_env(name: str) -> str:
@@ -67,19 +68,30 @@ def _build_credential() -> ChainedTokenCredential | DefaultAzureCredential:
     return DefaultAzureCredential()
 
 
+def _is_foundry_v1_endpoint(endpoint: str) -> bool:
+    return endpoint.rstrip("/").endswith("/openai/v1")
+
+
 @lru_cache(maxsize=1)
-def _client() -> tuple[AzureOpenAI, str, str]:
+def _client() -> tuple[AzureOpenAI | OpenAI, str, str, bool]:
     endpoint = _require_env("AZURE_OPENAI_ENDPOINT")
     deployment = _require_env("AZURE_OPENAI_DEPLOYMENT")
     api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
+    foundry_v1 = _is_foundry_v1_endpoint(endpoint)
 
     api_key = os.getenv("AZURE_OPENAI_API_KEY")
+    if foundry_v1:
+        credential = api_key or get_bearer_token_provider(_build_credential(), _FOUNDRY_SCOPE)
+        auth_mode = "api_key" if api_key else "aad"
+        log.info("AOAI auth mode=%s api=responses endpoint=set deployment=set", auth_mode)
+        return OpenAI(api_key=credential, base_url=endpoint.rstrip("/")), deployment, "v1", True
     if api_key:
         log.info("AOAI auth mode=api_key endpoint=set deployment=set")
         return (
             AzureOpenAI(api_key=api_key, azure_endpoint=endpoint, api_version=api_version),
             deployment,
             api_version,
+            False,
         )
 
     log.info("AOAI auth mode=aad endpoint=set deployment=set")
@@ -92,6 +104,7 @@ def _client() -> tuple[AzureOpenAI, str, str]:
         ),
         deployment,
         api_version,
+        False,
     )
 
 
@@ -99,21 +112,35 @@ class AzureOpenAIChatClient:
     """Adapts AzureOpenAI to the generator.ChatClient protocol."""
 
     def __init__(self, deployment: str | None = None) -> None:
-        client, default_deployment, _ = _client()
+        client, default_deployment, _, foundry_v1 = _client()
         self._client = client
         self._deployment = deployment or default_deployment
+        self._foundry_v1 = foundry_v1
 
     def complete_json(self, system: str, user: str, *, temperature: float = 0.3) -> str:
         try:
-            resp = self._client.chat.completions.create(
-                model=self._deployment,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                temperature=temperature,
-                response_format={"type": "json_object"},
-            )
+            if self._foundry_v1:
+                kwargs: dict[str, object] = {
+                    "model": self._deployment,
+                    "instructions": system,
+                    "input": user,
+                    "text": {"format": {"type": "json_object"}},
+                }
+                if not self._deployment.casefold().startswith("gpt-5"):
+                    kwargs["temperature"] = temperature
+                resp = self._client.responses.create(**kwargs)  # type: ignore[arg-type]
+                content = resp.output_text
+            else:
+                resp = self._client.chat.completions.create(
+                    model=self._deployment,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    temperature=temperature,
+                    response_format={"type": "json_object"},
+                )
+                content = resp.choices[0].message.content if resp.choices else None
         except Exception as e:
             # Surface the underlying error class + a short message snippet so the
             # caller (and the run log) can distinguish auth/tenant/deployment issues
@@ -121,7 +148,6 @@ class AzureOpenAIChatClient:
             msg = str(e)
             log.warning("AOAI call failed: %s: %s", type(e).__name__, msg[:300])
             raise GenerationError(f"AOAI call failed: {type(e).__name__}: {msg[:200]}") from e
-        content = resp.choices[0].message.content if resp.choices else None
         if not content:
             raise GenerationError("AOAI returned empty content")
         return content
@@ -142,6 +168,25 @@ class AzureOpenAIChatClient:
             "temperature": temperature,
         }
         try:
+            if self._foundry_v1:
+                instructions = "\n\n".join(
+                    message["content"] for message in messages if message["role"] == "system"
+                )
+                response_input = [message for message in messages if message["role"] != "system"]
+                kwargs = {
+                    "model": self._deployment,
+                    "input": response_input,
+                }
+                if instructions:
+                    kwargs["instructions"] = instructions
+                if max_tokens is not None:
+                    kwargs["max_output_tokens"] = max_tokens
+                if not self._deployment.casefold().startswith("gpt-5"):
+                    kwargs["temperature"] = temperature
+                response = self._client.responses.create(**kwargs)  # type: ignore[arg-type]
+                if not response.output_text:
+                    raise GenerationError("AOAI returned empty content")
+                return response.output_text
             kwargs = dict(base_kwargs)
             if max_tokens is not None:
                 kwargs["max_completion_tokens"] = max_tokens
@@ -171,7 +216,7 @@ class AzureOpenAIEmbeddingsClient:
     """AOAI embeddings client. Uses AZURE_OPENAI_EMBEDDING_DEPLOYMENT env var."""
 
     def __init__(self, deployment: str | None = None) -> None:
-        client, _, _ = _client()
+        client, _, _, _ = _client()
         self._client = client
         self._deployment = deployment or os.getenv(
             "AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "text-embedding-3-small"

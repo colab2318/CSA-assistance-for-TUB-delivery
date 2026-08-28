@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import time
 from pathlib import Path
 
@@ -200,3 +201,81 @@ def test_style_status_when_no_decks(client: TestClient, monkeypatch: pytest.Monk
     body = r.json()
     assert body["decks"] == []
     assert body["indexed_slides"] == 0
+
+
+def test_settings_round_trips_aoai_tenant_and_subscription(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
+    settings = client.get("/api/settings").json()["settings"]
+    settings["aoai"]["endpoint"] = "https://example.services.ai.azure.com/openai/v1"
+    settings["aoai"]["deployment"] = "gpt-test"
+    settings["aoai"]["tenant_id"] = "11111111-1111-1111-1111-111111111111"
+    settings["aoai"]["subscription_id"] = "22222222-2222-2222-2222-222222222222"
+
+    r = client.put("/api/settings", json=settings)
+    assert r.status_code == 200, r.text
+    saved = r.json()["settings"]["aoai"]
+    assert saved["tenant_id"] == "11111111-1111-1111-1111-111111111111"
+    assert saved["subscription_id"] == "22222222-2222-2222-2222-222222222222"
+
+    reloaded = client.get("/api/settings").json()["settings"]["aoai"]
+    assert reloaded["tenant_id"] == "11111111-1111-1111-1111-111111111111"
+    assert reloaded["subscription_id"] == "22222222-2222-2222-2222-222222222222"
+
+
+def test_settings_masks_api_key_and_preserves_it_on_unrelated_save(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+
+    settings = client.get("/api/settings").json()["settings"]
+    assert settings["aoai"]["api_key"] == ""
+
+    settings["aoai"]["endpoint"] = "https://example.openai.azure.com/"
+    settings["aoai"]["deployment"] = "gpt-test"
+    settings["aoai"]["api_key"] = "super-secret-value"  # noqa: S105
+    r = client.put("/api/settings", json=settings)
+    assert r.status_code == 200, r.text
+    masked = r.json()["settings"]["aoai"]["api_key"]
+    assert masked not in ("", "super-secret-value")
+    assert "super-secret-value" not in r.text
+
+    # Saving again with the masked placeholder unchanged must not erase the real key.
+    settings2 = client.get("/api/settings").json()["settings"]
+    assert settings2["aoai"]["api_key"] == masked
+    settings2["aoai"]["deployment"] = "gpt-test-2"
+    r2 = client.put("/api/settings", json=settings2)
+    assert r2.status_code == 200, r2.text
+    assert os.environ.get("AZURE_OPENAI_API_KEY") == "super-secret-value"
+
+    # Clearing the field removes the stored key.
+    settings3 = client.get("/api/settings").json()["settings"]
+    settings3["aoai"]["api_key"] = ""
+    r3 = client.put("/api/settings", json=settings3)
+    assert r3.status_code == 200, r3.text
+    assert "AZURE_OPENAI_API_KEY" not in os.environ
+
+
+def test_settings_save_clears_memoized_aoai_client(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.aoai_client import _client as aoai_client_cache
+
+    monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-old")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "FAKE-KEY-DO-NOT-LOG")  # noqa: S105
+    aoai_client_cache.cache_clear()
+    _, deployment_before, _, _ = aoai_client_cache()
+    assert deployment_before == "gpt-old"
+
+    settings = client.get("/api/settings").json()["settings"]
+    settings["aoai"]["deployment"] = "gpt-new"
+    r = client.put("/api/settings", json=settings)
+    assert r.status_code == 200, r.text
+
+    _, deployment_after, _, _ = aoai_client_cache()
+    assert deployment_after == "gpt-new"
+    aoai_client_cache.cache_clear()

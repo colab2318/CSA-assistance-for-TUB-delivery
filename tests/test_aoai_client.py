@@ -46,6 +46,66 @@ def test_complete_json_success(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["response_format"] == {"type": "json_object"}
 
 
+def test_foundry_v1_uses_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "AZURE_OPENAI_ENDPOINT",
+        "https://example.services.ai.azure.com/openai/v1",
+    )
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.4")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "FAKE-KEY-DO-NOT-LOG")  # noqa: S105
+    client = AzureOpenAIChatClient()
+    captured: dict[str, object] = {}
+
+    class _Resp:
+        output_text = '{"ok": true}'
+
+    def fake_create(**kwargs: object) -> _Resp:
+        captured.update(kwargs)
+        return _Resp()
+
+    monkeypatch.setattr(client._client.responses, "create", fake_create)
+
+    assert client.complete_json("system", "user") == '{"ok": true}'
+    assert captured["model"] == "gpt-5.4"
+    assert captured["instructions"] == "system"
+    assert captured["input"] == "user"
+    assert captured["text"] == {"format": {"type": "json_object"}}
+    assert "temperature" not in captured
+
+
+def test_foundry_v1_chat_uses_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "AZURE_OPENAI_ENDPOINT",
+        "https://example.services.ai.azure.com/openai/v1",
+    )
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.4")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "FAKE-KEY-DO-NOT-LOG")  # noqa: S105
+    client = AzureOpenAIChatClient()
+    captured: dict[str, object] = {}
+
+    class _Resp:
+        output_text = "OK"
+
+    def fake_create(**kwargs: object) -> _Resp:
+        captured.update(kwargs)
+        return _Resp()
+
+    monkeypatch.setattr(client._client.responses, "create", fake_create)
+    output = client.chat(
+        [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hello"},
+        ],
+        max_tokens=64,
+    )
+
+    assert output == "OK"
+    assert captured["instructions"] == "Be concise."
+    assert captured["input"] == [{"role": "user", "content": "Hello"}]
+    assert captured["max_output_tokens"] == 64
+    assert "temperature" not in captured
+
+
 def test_complete_json_empty_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
     monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-test")

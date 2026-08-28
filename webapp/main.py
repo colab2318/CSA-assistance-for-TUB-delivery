@@ -372,12 +372,19 @@ _SETTINGS_ENV_MAP: dict[tuple[str, str], str] = {
     ("aoai", "endpoint"): "AZURE_OPENAI_ENDPOINT",
     ("aoai", "deployment"): "AZURE_OPENAI_DEPLOYMENT",
     ("aoai", "api_version"): "AZURE_OPENAI_API_VERSION",
+    ("aoai", "tenant_id"): "AZURE_OPENAI_TENANT_ID",
+    ("aoai", "subscription_id"): "AZURE_OPENAI_SUBSCRIPTION_ID",
+    ("aoai", "api_key"): "AZURE_OPENAI_API_KEY",
     ("auth", "mode"): "AUTH_MODE",
     ("auth", "home_tenant_id"): "AAD_TENANT_ID",
     ("auth", "client_id"): "AAD_CLIENT_ID",
 }
 
 _VALID_AUTH_MODES = {"interactive", "azure_cli", "managed_identity", "service_principal"}
+
+# Shown in place of a saved AOAI API key so the real secret never round-trips
+# to the browser. Submitting this unchanged leaves the stored key untouched.
+_SECRET_MASK = "\u2022" * 8
 
 
 def _env_file_path() -> Path:
@@ -409,6 +416,9 @@ def _current_settings() -> Settings:
             "endpoint": g("AZURE_OPENAI_ENDPOINT"),
             "deployment": g("AZURE_OPENAI_DEPLOYMENT"),
             "api_version": g("AZURE_OPENAI_API_VERSION"),
+            "tenant_id": g("AZURE_OPENAI_TENANT_ID"),
+            "subscription_id": g("AZURE_OPENAI_SUBSCRIPTION_ID"),
+            "api_key": _SECRET_MASK if g("AZURE_OPENAI_API_KEY") else "",
         },
         "auth": {
             "mode": g("AUTH_MODE") or "interactive",
@@ -455,6 +465,8 @@ def put_settings(body: Settings) -> SettingsResponse:
     body_dict = body.model_dump()
     for (section, field), env_key in _SETTINGS_ENV_MAP.items():
         value = str(body_dict[section][field] or "").strip()
+        if env_key == "AZURE_OPENAI_API_KEY" and value == _SECRET_MASK:
+            continue  # unchanged -- never re-derive a real secret from its mask
         if value == "":
             # Remove the key entirely so callers fall back to defaults.
             unset_key(str(env_path), env_key, quote_mode="never")
@@ -462,6 +474,11 @@ def put_settings(body: Settings) -> SettingsResponse:
         else:
             set_key(str(env_path), env_key, value, quote_mode="never")
             os.environ[env_key] = value
+
+    # The AOAI client/credential are memoized for the process lifetime; drop
+    # the cache so a saved endpoint/tenant/key change applies immediately.
+    from app.aoai_client import _client as _aoai_client_cache
+    _aoai_client_cache.cache_clear()
 
     log.info(
         "settings updated: sections=%s",

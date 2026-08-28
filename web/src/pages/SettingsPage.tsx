@@ -5,7 +5,7 @@ const AUTH_MODES = ['interactive', 'azure_cli', 'managed_identity', 'service_pri
 
 const EMPTY: Settings = {
   sharepoint: { site_id: '', library: '', folder_path: '', tenant_id: '', subscription_id: '' },
-  aoai: { endpoint: '', deployment: '', api_version: '' },
+  aoai: { endpoint: '', deployment: '', api_version: '', tenant_id: '', subscription_id: '', api_key: '' },
   auth: { mode: 'interactive', home_tenant_id: '', client_id: '' },
 };
 
@@ -85,11 +85,29 @@ export function SettingsPage({ onSaved }: Props) {
         <h3 className="font-semibold mb-2">Azure OpenAI</h3>
         {input('Endpoint', form.aoai.endpoint,
           v => setForm({ ...form, aoai: { ...form.aoai, endpoint: v } }),
-          'https://<your-aoai>.openai.azure.com/')}
+          'https://<your-resource>.services.ai.azure.com/openai/v1')}
         {input('Deployment', form.aoai.deployment,
           v => setForm({ ...form, aoai: { ...form.aoai, deployment: v } }), 'gpt-4.1')}
-        {input('API version', form.aoai.api_version,
+        {input('API version (legacy openai.azure.com endpoints only)', form.aoai.api_version,
           v => setForm({ ...form, aoai: { ...form.aoai, api_version: v } }), '2024-10-21')}
+        {input('Tenant ID', form.aoai.tenant_id,
+          v => setForm({ ...form, aoai: { ...form.aoai, tenant_id: v } }),
+          'GUID of the tenant that owns the AI resource')}
+        {input('Subscription ID', form.aoai.subscription_id,
+          v => setForm({ ...form, aoai: { ...form.aoai, subscription_id: v } }),
+          'optional; alternative to tenant ID')}
+        <p className="text-xs text-slate-500 -mt-1 mb-2">
+          Set a tenant or subscription ID to pin Entra sign-in to the account that owns the
+          AI resource &mdash; required when your signed-in Azure account is in a different tenant.
+        </p>
+        {input('API key (optional, overrides Entra sign-in)', form.aoai.api_key,
+          v => setForm({ ...form, aoai: { ...form.aoai, api_key: v } }),
+          'leave blank to use Entra sign-in', 'password')}
+        <p className="text-xs text-slate-500 -mt-1">
+          {resp?.settings.aoai.api_key
+            ? 'A key is already saved. Keep the masked value to leave it unchanged, or clear the field to remove it.'
+            : 'Leave blank to authenticate with your signed-in Azure identity.'}
+        </p>
       </section>
 
       <section className="border border-slate-200 rounded p-4 mb-4">

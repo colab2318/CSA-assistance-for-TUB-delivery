@@ -17,9 +17,12 @@ python -m pip install -e ".[dev]"
 copy .env.example .env   # then fill in values
 ```
 
-At minimum, configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, and
-`AZURE_OPENAI_API_VERSION` in `.env`. Without Azure OpenAI configuration, the app can still
-run in deterministic offline mode, but it will not generate AI-authored speaker scripts.
+At minimum, configure `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_DEPLOYMENT` in `.env`.
+Foundry v1 endpoints ending in `/openai/v1` use the Responses API. Legacy
+`https://<resource>.openai.azure.com/` endpoints also require `AZURE_OPENAI_API_VERSION`.
+Set `AZURE_OPENAI_TENANT_ID` or `AZURE_OPENAI_SUBSCRIPTION_ID` when the AI resource is in a
+different tenant from your default Azure CLI account. Without Azure OpenAI configuration, the
+app can still run in deterministic offline mode, but it will not generate AI-authored scripts.
 
 ## Web app usage
 
