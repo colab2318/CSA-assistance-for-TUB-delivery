@@ -27,6 +27,7 @@ from app.decisions import (
     save_decisions,
 )
 from app.errors import AuthError, InventoryError, SharePointError, TOCError
+from app.inventory import CustomerInventory, inventory_from_csv
 from app.toc import load_toc_xlsx
 from app.topics import load_topic_map
 
@@ -63,6 +64,8 @@ if os.getenv("WEBSITE_INSTANCE_ID"):
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="CSA TUB Assistant", version="0.1.0")
+
+_MAX_INVENTORY_CSV_BYTES = 10 * 1024 * 1024
 
 # Permissive CORS for the local Vite dev server (5173).
 app.add_middleware(
@@ -523,6 +526,27 @@ async def upload(deck: UploadFile, toc: UploadFile | None = None) -> UploadRespo
 
 # ---------- decisions / inventory ----------
 
+@app.post("/api/inventory/upload", response_model=InventoryDTO)
+async def upload_inventory(file: UploadFile) -> InventoryDTO:
+    if not file.filename or Path(file.filename).suffix.casefold() != ".csv":
+        raise HTTPException(status_code=400, detail="customer inventory must be a .csv file")
+    content = await file.read(_MAX_INVENTORY_CSV_BYTES + 1)
+    if len(content) > _MAX_INVENTORY_CSV_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="customer inventory CSV exceeds the 10 MB limit",
+        )
+    try:
+        inventory = inventory_from_csv(content)
+    except InventoryError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return InventoryDTO(
+        tenant_id_hash=inventory.tenant_id_hash,
+        subscription_count=inventory.subscription_count,
+        resource_types=dict(inventory.resource_types),
+        regions=dict(inventory.regions),
+    )
+
 @app.post("/api/decisions", response_model=DecisionsResponse)
 def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsResponse:
     deck = _safe_local_path(req.deck)
@@ -550,8 +574,13 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
         entries = [TocEntry(s.title or f"Slide {s.index + 1}", "Untitled", (s.index,), source="deck")
                    for s in slides]
 
-    inv: InventoryDTO | None = None
-    inventory = None
+    inv = req.inventory
+    inventory = CustomerInventory(
+        tenant_id_hash=inv.tenant_id_hash,
+        subscription_count=inv.subscription_count,
+        resource_types=dict(inv.resource_types),
+        regions=dict(inv.regions),
+    ) if inv else None
     inventory_warning: str | None = None
     customer_tenant = _normalize_tenant(req.customer_tenant)
     # Resolve whether we can produce a token for the customer tenant.
@@ -567,7 +596,7 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
             "Sign in to the customer tenant or run the desktop app to enumerate."
         )
         customer_tenant = ""
-    if customer_tenant:
+    if customer_tenant and inventory is None:
         from app.inventory import fetch_inventory
         skip_fetch = False
         if has_oauth_session and customer_session is not None:

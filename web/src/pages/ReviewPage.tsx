@@ -236,6 +236,8 @@ export function ReviewPage({
   const [byotToken, setByotToken] = useState('');
   const [byotBusy, setByotBusy] = useState(false);
   const [byotErr, setByotErr] = useState<string | null>(null);
+  const [offlineInventoryName, setOfflineInventoryName] = useState<string | null>(null);
+  const [offlineInventoryBusy, setOfflineInventoryBusy] = useState(false);
 
   const refreshAuthStatus = async () => {
     if (!customerAuthEnabled && !customerByotEnabled) return;
@@ -256,11 +258,11 @@ export function ReviewPage({
     }
   };
 
-  const load = async () => {
+  const load = async (uploadedInventory: Inventory | null = null) => {
     setLoading(true); setErr(null);
     try {
       const tenant = customerTenant.trim();
-      const r = await api.decisions(source.deck, source.toc, tenant || null);
+      const r = await api.decisions(source.deck, source.toc, uploadedInventory ? null : (tenant || null), uploadedInventory);
       setDecisions(r.decisions);
       setInventory(r.inventory);
       setInventoryWarning(r.inventory_warning);
@@ -271,6 +273,25 @@ export function ReviewPage({
         setCustomerContext(`Customer uses: ${top}. Subscriptions: ${r.inventory.subscription_count}.`);
       }
     } catch (e) { setErr(String(e)); } finally { setLoading(false); }
+  };
+
+  const importOfflineInventory = async (file: File) => {
+    setOfflineInventoryBusy(true); setErr(null);
+    try {
+      const imported = await api.uploadInventory(file);
+      setOfflineInventoryName(file.name);
+      await load(imported);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setOfflineInventoryBusy(false);
+    }
+  };
+
+  const clearOfflineInventory = async () => {
+    setOfflineInventoryName(null);
+    setInventory(null);
+    await load(null);
   };
 
   useEffect(() => { load(); refreshAuthStatus(); /* on mount + when tenant cleared via Reload */ }, []);
@@ -431,10 +452,36 @@ export function ReviewPage({
               )}
             </div>
           )}
-          <button onClick={load} disabled={!inventoryEnabled && !((customerAuthEnabled || customerByotEnabled) && authStatus?.signed_in)}
+          <button onClick={() => { setOfflineInventoryName(null); void load(null); }} disabled={!inventoryEnabled && !((customerAuthEnabled || customerByotEnabled) && authStatus?.signed_in)}
             className="mt-2 text-sm text-azure-700 underline disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed">
             Reload with this tenant
           </button>
+          <div className="mt-4 pt-3 border-t">
+            <div className="text-sm font-medium">Offline Azure inventory CSV</div>
+            <p className="mt-1 text-xs text-slate-500">
+              Use an Azure resources export when customer tenant access is unavailable.
+            </p>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              disabled={offlineInventoryBusy || loading}
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void importOfflineInventory(file);
+                e.currentTarget.value = '';
+              }}
+              className="mt-2 block w-full text-xs file:mr-3 file:border file:border-slate-300 file:rounded file:bg-white file:px-2 file:py-1"
+            />
+            {offlineInventoryBusy && <div className="mt-1 text-xs text-slate-500">Importing inventory...</div>}
+            {offlineInventoryName && (
+              <div className="mt-2 flex items-center gap-2 text-xs">
+                <span className="text-green-700">Using {offlineInventoryName}</span>
+                <button type="button" onClick={() => void clearOfflineInventory()} className="text-azure-700 underline">
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
         </label>
         <label className="block">
           <span className="text-sm font-medium">Customer context (sent to model)</span>
@@ -445,8 +492,8 @@ export function ReviewPage({
 
       {inventory && (
         <div className="text-xs text-slate-600">
-          Inventory: {inventory.subscription_count} sub(s), {Object.keys(inventory.resource_types).length} resource type(s).
-          Tenant hash <code>{inventory.tenant_id_hash}</code>.
+          Inventory: {inventory.subscription_count} sub(s), {Object.values(inventory.resource_types).reduce((a, b) => a + b, 0)} resource(s), {Object.keys(inventory.resource_types).length} resource type(s).
+          {offlineInventoryName ? ' Source: offline CSV.' : <> Tenant hash <code>{inventory.tenant_id_hash}</code>.</>}
         </div>
       )}
       {inventoryWarning && (

@@ -52,6 +52,7 @@ class DecisionsRequest(BaseModel):
     deck: str  # local path returned from /sources/upload or /sources/fetch
     toc: str | None = None
     customer_tenant: str | None = None
+    inventory: InventoryDTO | None = None
 
 
 class DecisionsResponse(BaseModel):

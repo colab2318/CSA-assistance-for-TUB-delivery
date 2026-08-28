@@ -133,6 +133,38 @@ def test_title_only_tub_export_maps_updates_to_deck_slides(
     assert [decision["slide_indices"] for decision in decisions] == [[1], [3]]
 
 
+def test_offline_inventory_upload_drives_decision_relevance(client: TestClient) -> None:
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide.shapes.title.text = "AKS update"
+    deck = io.BytesIO()
+    presentation.save(deck)
+    uploaded_deck = client.post(
+        "/api/sources/upload",
+        files={"deck": ("aks.pptx", deck.getvalue(), "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    ).json()
+
+    csv_content = (
+        "NAME,TYPE,RESOURCE GROUP,LOCATION,SUBSCRIPTION\n"
+        "aks-one,Kubernetes service,rg-one,East US,Customer Production\n"
+    ).encode()
+    uploaded_inventory = client.post(
+        "/api/inventory/upload",
+        files={"file": ("Azureresources_Tub.csv", csv_content, "text/csv")},
+    )
+
+    assert uploaded_inventory.status_code == 200, uploaded_inventory.text
+    inventory = uploaded_inventory.json()
+    assert inventory["resource_types"] == {"microsoft.containerservice/managedclusters": 1}
+    response = client.post(
+        "/api/decisions",
+        json={**uploaded_deck, "inventory": inventory},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["decisions"][0]["relevance"] == "HIGH"
+    assert response.json()["inventory"] == inventory
+
+
 def test_decisions_rejects_path_outside_workdir(client: TestClient) -> None:
     r = client.post("/api/decisions", json={"deck": "C:/Windows/win.ini"})
     assert r.status_code == 400

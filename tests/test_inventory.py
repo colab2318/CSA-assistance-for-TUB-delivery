@@ -9,6 +9,7 @@ from app.inventory import (
     RG_QUERY_URL,
     SUBSCRIPTIONS_URL,
     fetch_inventory,
+    inventory_from_csv,
     list_subscriptions,
 )
 
@@ -76,3 +77,39 @@ def test_token_not_logged(caplog: pytest.LogCaptureFixture) -> None:
     respx.get(SUBSCRIPTIONS_URL).respond(200, json={"value": []})
     list_subscriptions(lambda: secret)
     assert all(secret not in rec.getMessage() for rec in caplog.records)
+
+
+def test_inventory_from_portal_csv_aggregates_friendly_types() -> None:
+    content = (
+        "NAME,TYPE,RESOURCE GROUP,LOCATION,SUBSCRIPTION\n"
+        "aks-one,Azure Kubernetes Service,rg-one,eastus,Customer Production\n"
+        "aks-two,Azure Kubernetes Service,rg-two,eastus,Customer Production\n"
+        "storage-one,Storage account,rg-one,westus2,Customer Development\n"
+    ).encode()
+
+    inventory = inventory_from_csv(content)
+
+    assert inventory.tenant_id_hash == "offline-csv"
+    assert inventory.subscription_count == 2
+    assert inventory.resource_types == {
+        "microsoft.containerservice/managedclusters": 2,
+        "microsoft.storage/storageaccounts": 1,
+    }
+    assert inventory.regions == {"eastus": 2, "westus2": 1}
+
+
+def test_inventory_from_summary_csv_uses_count_column() -> None:
+    content = (
+        "Resource Type,Region,Resource Count\n"
+        "microsoft.keyvault/vaults,centralus,12\n"
+    ).encode()
+
+    inventory = inventory_from_csv(content)
+
+    assert inventory.resource_types == {"microsoft.keyvault/vaults": 12}
+    assert inventory.regions == {"centralus": 12}
+
+
+def test_inventory_from_csv_requires_type_column() -> None:
+    with pytest.raises(InventoryError, match="Type"):
+        inventory_from_csv(b"Name,Location\nthing,eastus\n")

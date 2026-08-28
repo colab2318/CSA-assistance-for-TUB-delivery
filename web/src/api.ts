@@ -95,11 +95,15 @@ export const api = {
     if (toc) fd.append('toc', toc);
     return fetch('/api/sources/upload', { method: 'POST', body: fd }).then(j<UploadResponse>);
   },
-  decisions: (deck: string, toc: string | null, customer_tenant: string | null) =>
+  uploadInventory: (file: File) => {
+    const fd = new FormData(); fd.append('file', file);
+    return fetch('/api/inventory/upload', { method: 'POST', body: fd }).then(j<Inventory>);
+  },
+  decisions: (deck: string, toc: string | null, customer_tenant: string | null, inventory?: Inventory | null) =>
     fetch('/api/decisions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ deck, toc, customer_tenant }),
+      body: JSON.stringify({ deck, toc, customer_tenant, inventory: inventory || null }),
     }).then(j<DecisionsResponse>),
   runs: (body: { deck: string; decisions: Decision[]; customer_tenant: string | null;
                  customer_context: string; customer_resource_counts?: Record<string, number>;

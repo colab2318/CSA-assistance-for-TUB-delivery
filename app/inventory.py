@@ -7,7 +7,9 @@ Uses the ARM REST endpoint directly (no extra SDK dep). Scope is restricted to:
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import logging
 from dataclasses import dataclass, field
 from typing import Callable
@@ -44,6 +46,118 @@ class CustomerInventory:
     resource_types: dict[str, int] = field(default_factory=dict)
     regions: dict[str, int] = field(default_factory=dict)
     subscription_count: int = 0
+
+
+_FRIENDLY_TYPE_ALIASES = {
+    "application gateway": "microsoft.network/applicationgateways",
+    "app service": "microsoft.web/sites",
+    "app services": "microsoft.web/sites",
+    "azure cosmos db": "microsoft.documentdb/databaseaccounts",
+    "azure kubernetes service": "microsoft.containerservice/managedclusters",
+    "azure machine learning workspace": "microsoft.machinelearningservices/workspaces",
+    "azure sql database hyperscale": "microsoft.sql/servers/databases",
+    "container app": "microsoft.app/containerapps",
+    "container apps": "microsoft.app/containerapps",
+    "container registry": "microsoft.containerregistry/registries",
+    "cosmos db account": "microsoft.documentdb/databaseaccounts",
+    "event grid system topic": "microsoft.eventgrid/systemtopics",
+    "event grid topic": "microsoft.eventgrid/topics",
+    "event hubs namespace": "microsoft.eventhub/namespaces",
+    "key vault": "microsoft.keyvault/vaults",
+    "kubernetes service": "microsoft.containerservice/managedclusters",
+    "load balancer": "microsoft.network/loadbalancers",
+    "log analytics workspace": "microsoft.operationalinsights/workspaces",
+    "managed identity": "microsoft.managedidentity/userassignedidentities",
+    "network interface": "microsoft.network/networkinterfaces",
+    "network security group": "microsoft.network/networksecuritygroups",
+    "private endpoint": "microsoft.network/privateendpoints",
+    "public ip address": "microsoft.network/publicipaddresses",
+    "recovery services vault": "microsoft.recoveryservices/vaults",
+    "route table": "microsoft.network/routetables",
+    "service bus namespace": "microsoft.servicebus/namespaces",
+    "snapshot": "microsoft.compute/snapshots",
+    "sql database": "microsoft.sql/servers/databases",
+    "sql server": "microsoft.sql/servers",
+    "storage account": "microsoft.storage/storageaccounts",
+    "synapse workspace": "microsoft.synapse/workspaces",
+    "virtual machine": "microsoft.compute/virtualmachines",
+    "virtual machine scale set": "microsoft.compute/virtualmachinescalesets",
+    "virtual machines": "microsoft.compute/virtualmachines",
+    "virtual network": "microsoft.network/virtualnetworks",
+}
+
+
+def _header_key(value: str) -> str:
+    return "".join(c for c in value.casefold() if c.isalnum())
+
+
+def inventory_from_csv(content: bytes) -> CustomerInventory:
+    """Parse raw or summarized Azure Resource Graph/Portal CSV inventory."""
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise InventoryError("inventory CSV must use UTF-8 encoding") from e
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise InventoryError("inventory CSV is empty or has no header row")
+    headers = {_header_key(name): name for name in reader.fieldnames if name}
+    type_header = next(
+        (headers[key] for key in ("type", "resourcetype") if key in headers),
+        None,
+    )
+    if type_header is None:
+        raise InventoryError("inventory CSV must include a Type or Resource Type column")
+    location_header = next(
+        (headers[key] for key in ("location", "region") if key in headers),
+        None,
+    )
+    subscription_header = next(
+        (headers[key] for key in ("subscriptionid", "subscription") if key in headers),
+        None,
+    )
+    count_header = next(
+        (headers[key] for key in ("count", "resourcecount") if key in headers),
+        None,
+    )
+
+    resource_types: dict[str, int] = {}
+    regions: dict[str, int] = {}
+    subscriptions: set[str] = set()
+    row_count = 0
+    for row_number, row in enumerate(reader, start=2):
+        raw_type = str(row.get(type_header) or "").strip()
+        if not raw_type:
+            continue
+        row_count += 1
+        resource_type = _FRIENDLY_TYPE_ALIASES.get(raw_type.casefold(), raw_type.casefold())
+        count = 1
+        if count_header and str(row.get(count_header) or "").strip():
+            try:
+                count = int(str(row[count_header]).replace(",", "").strip())
+            except ValueError as e:
+                raise InventoryError(f"inventory CSV row {row_number} has an invalid count") from e
+            if count < 0:
+                raise InventoryError(f"inventory CSV row {row_number} has a negative count")
+        resource_types[resource_type] = resource_types.get(resource_type, 0) + count
+
+        if location_header:
+            location = str(row.get(location_header) or "").strip().casefold()
+            if location:
+                regions[location] = regions.get(location, 0) + count
+        if subscription_header:
+            subscription = str(row.get(subscription_header) or "").strip()
+            if subscription:
+                subscriptions.add(subscription)
+
+    if row_count == 0:
+        raise InventoryError("inventory CSV contains no resource rows")
+    return CustomerInventory(
+        tenant_id_hash="offline-csv",
+        resource_types=resource_types,
+        regions=regions,
+        subscription_count=len(subscriptions),
+    )
 
 
 def _hash_id(value: str) -> str:
