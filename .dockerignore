@@ -1,0 +1,23 @@
+# Exclude things we don't need in the container image.
+.venv/
+**/__pycache__/
+**/*.pyc
+.git/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+web/node_modules/
+web/dist/
+web/.vite/
+**/.DS_Store
+*.log
+.env
+.env.local
+**/runs/
+**/uploads/
+**/style_index.sqlite
+**/history.sqlite
+build/
+dist/
+*.egg-info/

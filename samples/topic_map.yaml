@@ -1,0 +1,25 @@
+# Topic -> Azure resource type(s) map. Keys are matched case-insensitively against
+# the Update Title. Values are Azure resource types (lowercase). A trailing "/*"
+# means "any resource type under this provider/family".
+AKS:
+  - microsoft.containerservice/managedclusters
+Azure OpenAI:
+  - microsoft.cognitiveservices/accounts
+Storage:
+  - microsoft.storage/storageaccounts
+Networking:
+  - microsoft.network/*
+App Service:
+  - microsoft.web/sites
+Container Apps:
+  - microsoft.app/containerapps
+Cosmos DB:
+  - microsoft.documentdb/databaseaccounts
+Functions:
+  - microsoft.web/sites/functions
+  - microsoft.web/sites
+Key Vault:
+  - microsoft.keyvault/vaults
+SQL:
+  - microsoft.sql/servers
+  - microsoft.sql/servers/databases

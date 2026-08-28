@@ -1,0 +1,7 @@
+# Optional extra topics requested by the customer. Loaded via --extra-topics.
+- title: "Cost guardrails for AOAI workloads"
+  rationale: "Customer is scaling Azure OpenAI usage and wants budget controls."
+  slide_hint: null
+- title: "AKS cluster upgrade strategy"
+  rationale: "Two prod clusters approaching EOL Kubernetes version."
+  slide_hint: null

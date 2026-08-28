@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+.env.local
+
+# Tooling
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+
+# IDE
+.vscode/
+.idea/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+web/tsconfig.tsbuildinfo
+
+# Build artifacts (PyInstaller etc.)
+build/
+dist/
+*.spec.bak
+
+# Project
+assets/style/*.pptx
+assets/style/*.xlsx
+runs/
+uploads/
+*.log
+*.sqlite
+*.sqlite3
+
+# OS
+Thumbs.db
+.DS_Store
