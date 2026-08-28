@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 from pptx import Presentation
 
 
@@ -25,6 +26,7 @@ def env_localappdata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def client(env_localappdata: Path) -> TestClient:
     # Re-import to pick up patched env each time.
     import importlib
+
     import webapp.main as wm
     importlib.reload(wm)
     return TestClient(wm.app)
@@ -101,14 +103,52 @@ def test_upload_then_decisions_then_offline_run(
     assert any(item["id"] == job_id for item in h)
 
 
+def test_title_only_tub_export_maps_updates_to_deck_slides(
+    client: TestClient, deck_bytes: bytes
+) -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Update Type", "Service", "Category", "Title", "Published Date", "Link"])
+    sheet.append(["Other changes", "Test", "Testing", "Update One", "Aug 27, 2026", ""])
+    sheet.append(["Other changes", "Test", "Testing", "Update Three", "Aug 27, 2026", ""])
+    toc = io.BytesIO()
+    workbook.save(toc)
+
+    uploaded = client.post(
+        "/api/sources/upload",
+        files={
+            "deck": ("test.pptx", deck_bytes,
+                     "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            "toc": ("updates.xlsx", toc.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        },
+    )
+    assert uploaded.status_code == 200, uploaded.text
+
+    response = client.post("/api/decisions", json=uploaded.json())
+
+    assert response.status_code == 200, response.text
+    decisions = response.json()["decisions"]
+    assert [decision["update_title"] for decision in decisions] == ["Update One", "Update Three"]
+    assert [decision["slide_indices"] for decision in decisions] == [[1], [3]]
+
+
 def test_decisions_rejects_path_outside_workdir(client: TestClient) -> None:
     r = client.post("/api/decisions", json={"deck": "C:/Windows/win.ini"})
     assert r.status_code == 400
 
 
 def test_decisions_rejects_malformed_tenant(client: TestClient, deck_bytes: bytes) -> None:
-    up = client.post("/api/sources/upload",
-                     files={"deck": ("d.pptx", deck_bytes, "application/vnd.openxmlformats-officedocument.presentationml.presentation")})
+    up = client.post(
+        "/api/sources/upload",
+        files={
+            "deck": (
+                "d.pptx",
+                deck_bytes,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
+        },
+    )
     deck = up.json()["deck"]
     r = client.post("/api/decisions", json={"deck": deck, "customer_tenant": "not-a-tenant"})
     assert r.status_code == 400

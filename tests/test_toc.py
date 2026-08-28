@@ -32,6 +32,33 @@ def test_load_toc_basic(tmp_path: Path) -> None:
     assert entries[2].slide_indices == (30, 32, 33)
 
 
+def test_load_tub_updates_export_with_title_and_category(tmp_path: Path) -> None:
+    p = tmp_path / "updates.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Update Type", "Service", "Category", "Title", "Published Date", "Link"])
+    ws.append([
+        "Public Preview",
+        "Azure Bastion",
+        "Networking",
+        "Public Preview: IPv6 dual-stack support for Azure Bastion",
+        "Aug 26, 2026",
+        "https://azure.microsoft.com/en-us/updates/?id=570025",
+    ])
+    wb.save(str(p))
+
+    entries = load_toc_xlsx(p)
+
+    assert entries == [
+        TocEntry(
+            "Public Preview: IPv6 dual-stack support for Azure Bastion",
+            "Networking",
+            (),
+            source="xlsx",
+        )
+    ]
+
+
 def test_load_toc_missing_title_column_raises(tmp_path: Path) -> None:
     p = tmp_path / "bad.xlsx"
     wb = Workbook()
@@ -71,4 +98,21 @@ def test_reconcile_no_mismatch_when_deck_silent() -> None:
     xlsx = [TocEntry("AKS", None, (10, 11), source="xlsx")]
     deck: list[TocEntry] = []
     out = reconcile(xlsx, deck)
+    assert out[0].mismatch is False
+
+
+def test_reconcile_fills_missing_slide_from_normalized_title() -> None:
+    xlsx = [
+        TocEntry(
+            "Azure Developer CLI (azd) - August 2026",
+            "Developer Tools",
+            (),
+            source="xlsx",
+        )
+    ]
+    deck = [TocEntry("Azure Developer CLI (azd): August 2026", None, (15,), source="deck")]
+
+    out = reconcile(xlsx, deck)
+
+    assert out[0].slide_indices == (15,)
     assert out[0].mismatch is False

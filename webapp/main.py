@@ -531,6 +531,15 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
         toc = _safe_local_path(req.toc)
         try:
             entries = load_toc_xlsx(toc)
+            if entries and any(not entry.slide_indices for entry in entries):
+                from app.pptx_io import load_deck, read_slides
+                from app.toc import TocEntry, reconcile
+                slides = read_slides(load_deck(deck))
+                deck_entries = [
+                    TocEntry(slide.title, None, (slide.index,), source="deck")
+                    for slide in slides if slide.title
+                ]
+                entries = reconcile(entries, deck_entries)
         except TOCError as e:
             raise HTTPException(status_code=400, detail=f"TOC parse failed: {e}") from e
     if not entries:

@@ -38,7 +38,6 @@ export function App() {
           <div className="text-xs opacity-80">
             {config && (
               <>
-                SharePoint: {config.sharepoint_configured ? '✓' : '—'} ·
                 AOAI: {config.aoai_configured ? '✓' : '—'} ·
                 auth: {config.auth_mode}
               </>
@@ -60,7 +59,6 @@ export function App() {
         {tab === 'run' && stage === 'pick' && (
           <SourcePicker
             onPicked={(s) => { setSource(s); setStage('review'); }}
-            sharepointConfigured={!!config?.sharepoint_configured}
           />
         )}
         {tab === 'run' && stage === 'review' && source && (
@@ -88,7 +86,6 @@ export function App() {
             customerContext={customerContext}
             customerResourceCounts={resourceCounts}
             offline={!config?.aoai_configured}
-            sharepointEnabled={!!config?.sharepoint_enabled}
             jobId={jobId}
             setJobId={setJobId}
             onReset={reset}

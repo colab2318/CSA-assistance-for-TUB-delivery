@@ -5,7 +5,7 @@ import { Source } from '../App';
 interface SlidePreview { index: number; title: string; degraded: boolean; script: string; }
 
 export function RunPage({
-  source, decisions, customerTenant, customerContext, customerResourceCounts, offline, sharepointEnabled, jobId, setJobId, onReset,
+  source, decisions, customerTenant, customerContext, customerResourceCounts, offline, jobId, setJobId, onReset,
 }: {
   source: Source;
   decisions: Decision[];
@@ -13,7 +13,6 @@ export function RunPage({
   customerContext: string;
   customerResourceCounts: Record<string, number>;
   offline: boolean;
-  sharepointEnabled: boolean;
   jobId: string | null;
   setJobId: (id: string) => void;
   onReset: () => void;
@@ -23,7 +22,6 @@ export function RunPage({
   const [slides, setSlides] = useState<SlidePreview[]>([]);
   const [done, setDone] = useState<{ output_path: string; errors: string[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [uploadInfo, setUploadInfo] = useState<string | null>(null);
   const startedRef = useRef(false);
   const useOffline = offline;
 
@@ -114,29 +112,10 @@ export function RunPage({
         <div className="bg-green-50 border border-green-200 rounded p-4 space-y-2">
           <div className="font-semibold text-green-800">Run complete.</div>
           <div className="text-sm">Output: <code>{done.output_path}</code></div>
-          <div className="flex gap-2">
-            <a href={api.downloadUrl(jobId)}
-              className="px-4 py-2 bg-azure-600 text-white rounded hover:bg-azure-700">
-              Download PPTX
-            </a>
-            <button
-              onClick={async () => {
-                try {
-                  const r = await api.uploadToSharePoint(jobId);
-                  setUploadInfo(r.webUrl);
-                } catch (e) { setErr(String(e)); }
-              }}
-              disabled={!sharepointEnabled}
-              title={sharepointEnabled ? '' : 'SharePoint upload is disabled on this deployment'}
-              className="px-4 py-2 border rounded hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed">
-              Upload to SharePoint
-            </button>
-          </div>
-          {uploadInfo && (
-            <div className="text-sm">
-              Uploaded: <a href={uploadInfo} target="_blank" rel="noreferrer" className="text-azure-700 underline">{uploadInfo}</a>
-            </div>
-          )}
+          <a href={api.downloadUrl(jobId)}
+            className="inline-flex px-4 py-2 bg-azure-600 text-white rounded hover:bg-azure-700">
+            Download PPTX
+          </a>
           {done.errors.length > 0 && (
             <details>
               <summary className="text-sm text-amber-800 cursor-pointer">{done.errors.length} per-slide errors</summary>

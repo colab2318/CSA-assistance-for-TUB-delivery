@@ -24,7 +24,7 @@ from .inventory import CustomerInventory, fetch_inventory
 from .logging_utils import configure_logging
 from .pipeline import run as run_pipeline
 from .style_index import EmbeddingsClient, StyleIndex, build_or_load_index
-from .toc import load_toc_xlsx, select_slides
+from .toc import TocEntry, load_toc_xlsx, reconcile, select_slides
 from .topics import load_topic_map
 
 app = typer.Typer(add_completion=False, help="CSA TUB Assistant — augment TUB decks with Speaker Notes.")
@@ -152,6 +152,14 @@ def run(
     if toc is not None:
         try:
             entries = load_toc_xlsx(toc)
+            if entries and any(not entry.slide_indices for entry in entries):
+                from .pptx_io import load_deck, read_slides
+                slides = read_slides(load_deck(deck))
+                deck_entries = [
+                    TocEntry(slide.title, None, (slide.index,), source="deck")
+                    for slide in slides if slide.title
+                ]
+                entries = reconcile(entries, deck_entries)
         except TOCError as e:
             console.print(f"[yellow]TOC parse failed:[/yellow] {e}")
 

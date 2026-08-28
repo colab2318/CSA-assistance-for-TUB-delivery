@@ -5,6 +5,7 @@ If .xlsx is missing or unreadable, fall back to in-deck TOC (degraded run).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,10 +39,12 @@ def load_toc_xlsx(xlsx_path: Path) -> list[TocEntry]:
         return []
 
     header = [str(c).strip().lower() if c is not None else "" for c in rows[0]]
-    try:
-        title_col = next(i for i, h in enumerate(header) if "update" in h and "title" in h)
-    except StopIteration as e:
-        raise TOCError("TOC xlsx missing 'Update Title' column") from e
+    title_col = next(
+        (i for i, h in enumerate(header) if "update" in h and "title" in h),
+        next((i for i, h in enumerate(header) if h == "title"), None),
+    )
+    if title_col is None:
+        raise TOCError("TOC xlsx missing 'Update Title' or 'Title' column")
     section_col = next((i for i, h in enumerate(header) if "section" in h or "category" in h), None)
     slide_col = next((i for i, h in enumerate(header) if "slide" in h), None)
 
@@ -50,7 +53,11 @@ def load_toc_xlsx(xlsx_path: Path) -> list[TocEntry]:
         if not row or row[title_col] in (None, ""):
             continue
         title = str(row[title_col]).strip()
-        section = str(row[section_col]).strip() if section_col is not None and row[section_col] else None
+        section = (
+            str(row[section_col]).strip()
+            if section_col is not None and row[section_col]
+            else None
+        )
         slide_indices: tuple[int, ...] = ()
         if slide_col is not None and row[slide_col] not in (None, ""):
             slide_indices = _parse_slide_range(str(row[slide_col]))
@@ -74,14 +81,25 @@ def _parse_slide_range(spec: str) -> tuple[int, ...]:
 
 
 def reconcile(xlsx_entries: list[TocEntry], deck_entries: list[TocEntry]) -> list[TocEntry]:
-    """xlsx is authoritative; flag mismatches against deck-derived TOC."""
-    deck_by_title = {e.update_title.lower(): e for e in deck_entries}
+    """Reconcile spreadsheet entries with deck titles while preserving explicit slide ranges."""
+    def normalize_title(title: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", title.casefold()).strip()
+
+    deck_by_title = {
+        normalized: e
+        for e in deck_entries
+        if (normalized := normalize_title(e.update_title))
+    }
     out: list[TocEntry] = []
     for e in xlsx_entries:
-        deck = deck_by_title.get(e.update_title.lower())
-        mismatch = bool(deck and deck.slide_indices and deck.slide_indices != e.slide_indices)
+        deck = deck_by_title.get(normalize_title(e.update_title))
+        mismatch = bool(
+            deck and e.slide_indices and deck.slide_indices
+            and deck.slide_indices != e.slide_indices
+        )
+        slide_indices = e.slide_indices or (deck.slide_indices if deck else ())
         out.append(
-            TocEntry(e.update_title, e.section, e.slide_indices, source="xlsx", mismatch=mismatch)
+            TocEntry(e.update_title, e.section, slide_indices, source="xlsx", mismatch=mismatch)
         )
     return out
 

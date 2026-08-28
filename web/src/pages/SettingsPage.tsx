@@ -64,8 +64,7 @@ export function SettingsPage({ onSaved }: Props) {
     <div className="max-w-3xl">
       <h2 className="text-xl font-semibold mb-1">Settings</h2>
       <p className="text-sm text-slate-600 mb-4">
-        Reconfigure SharePoint, Azure OpenAI, and the customer-tenant access
-        method. Changes are saved to{' '}
+        Reconfigure Azure OpenAI and the customer-tenant access method. Changes are saved to{' '}
         <code className="text-xs">{resp?.env_path || '.env'}</code> and applied
         on the next request — your current sign-in and any data already
         fetched in this session stay intact.
@@ -81,23 +80,6 @@ export function SettingsPage({ onSaved }: Props) {
           Saved. Existing access stays active; new values apply to the next call.
         </div>
       )}
-
-      <section className="border border-slate-200 rounded p-4 mb-4">
-        <h3 className="font-semibold mb-2">SharePoint</h3>
-        {input('Site ID', form.sharepoint.site_id,
-          v => setForm({ ...form, sharepoint: { ...form.sharepoint, site_id: v } }),
-          'microsoft.sharepoint.com:/teams/ASDIPRelease:')}
-        {input('Library', form.sharepoint.library,
-          v => setForm({ ...form, sharepoint: { ...form.sharepoint, library: v } }),
-          'IP Release')}
-        {input('Folder path', form.sharepoint.folder_path,
-          v => setForm({ ...form, sharepoint: { ...form.sharepoint, folder_path: v } }),
-          'Secure Infrastructure/.../Latest Release')}
-        {input('Tenant ID (optional)', form.sharepoint.tenant_id,
-          v => setForm({ ...form, sharepoint: { ...form.sharepoint, tenant_id: v } }))}
-        {input('Subscription ID (optional)', form.sharepoint.subscription_id,
-          v => setForm({ ...form, sharepoint: { ...form.sharepoint, subscription_id: v } }))}
-      </section>
 
       <section className="border border-slate-200 rounded p-4 mb-4">
         <h3 className="font-semibold mb-2">Azure OpenAI</h3>
