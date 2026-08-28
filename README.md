@@ -1,17 +1,65 @@
 # CSA TUB Assistant
 
-Desktop CLI that augments the monthly **Azure Technical Update Briefing** (TUB) PowerPoint deck with AI-generated Speaker Notes in the CSA's voice. Original deck and slide visuals are never modified — output is always a new PPTX.
+Local web app and CLI that augment the monthly **Azure Technical Update Briefing** (TUB) PowerPoint deck with AI-generated Speaker Notes in the CSA's voice. Original deck and slide visuals are never modified — output is always a new PPTX.
 
 See [.github/copilot-instructions.md](.github/copilot-instructions.md) for the binding build rules.
 
 ## Setup
 
+Requirements: Windows PowerShell and Python 3.11 or later.
+
 ```powershell
+git clone https://github.com/colab2318/CSA-assistance-for-TUB-delivery.git
+Set-Location ".\CSA-assistance-for-TUB-delivery"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 copy .env.example .env   # then fill in values
 ```
+
+At minimum, configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, and
+`AZURE_OPENAI_API_VERSION` in `.env`. Without Azure OpenAI configuration, the app can still
+run in deterministic offline mode, but it will not generate AI-authored speaker scripts.
+
+## Web app usage
+
+Start the app from the repository directory:
+
+```powershell
+.\start-tub.ps1
+```
+
+Alternatively, with the virtual environment activated:
+
+```powershell
+tub-assistant serve
+```
+
+Open <http://127.0.0.1:8765> and follow this workflow:
+
+1. Upload the monthly TUB `.pptx` deck.
+2. Optionally upload the matching TUB export `.xlsx`. Exports with columns such as `Title`,
+   `Service`, and `Category` are supported; titles are matched to slides automatically.
+3. On **Review keep / remove**, optionally add customer context using either tenant access or
+   an offline Azure inventory CSV.
+4. Review the HIGH, MEDIUM, and LOW relevance ratings and choose which updates to keep.
+5. Click **Run**, wait for processing to finish, and click **Download PPTX**.
+
+### Offline customer inventory CSV
+
+Use this when the customer cannot provide access to their Azure tenant:
+
+1. Ask the customer for an Azure resources CSV export. A standard Azure Portal export with
+   `NAME`, `TYPE`, `RESOURCE GROUP`, `LOCATION`, and `SUBSCRIPTION` columns is supported.
+2. On the Review page, choose the file under **Offline Azure inventory CSV**.
+3. Confirm that the aggregate subscription, resource, and resource-type counts appear.
+4. Review the recalculated relevance ratings, then continue with **Run**.
+
+The CSV must be UTF-8, have a `.csv` extension, and be no larger than 10 MB. Raw ARM resource
+types and common Azure Portal friendly type names are supported. The app uses aggregate type,
+region, and subscription counts; it does not send resource names, IDs, resource groups, links,
+or subscription identifiers to the model. Use **Clear** to remove the imported inventory or
+select another CSV to replace it.
 
 ## Auth modes
 
