@@ -24,6 +24,15 @@ Set `AZURE_OPENAI_TENANT_ID` or `AZURE_OPENAI_SUBSCRIPTION_ID` when the AI resou
 different tenant from your default Azure CLI account. Without Azure OpenAI configuration, the
 app can still run in deterministic offline mode, but it will not generate AI-authored scripts.
 
+### Troubleshooting Azure OpenAI authentication
+
+If authentication fails because Azure CLI is signed in to a different tenant, sign in to the
+tenant that owns the Azure OpenAI resource, then retry:
+
+```powershell
+az login --tenant "Tenant ID"
+```
+
 ## Web app usage
 
 Start the app from the repository directory:
