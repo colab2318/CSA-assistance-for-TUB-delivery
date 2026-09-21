@@ -17,12 +17,26 @@ python -m pip install -e ".[dev]"
 copy .env.example .env   # then fill in values
 ```
 
-At minimum, configure `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_DEPLOYMENT` in `.env`.
+At minimum, configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, and
+`AZURE_OPENAI_EMBEDDING_DEPLOYMENT` in `.env`. The chat and embedding values must be the exact
+deployment names from the same Foundry resource. Any compatible models can be used; no model
+deployment name is built into the application.
+
+> **Embedding model requirement:** A text-generation deployment such as `gpt-5.4` cannot be used
+> as `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` because it does not support the embeddings operation.
+> Configure a separate embedding-capable deployment, such as one backed by
+> `text-embedding-3-small` or `text-embedding-3-large`.
+
 Foundry v1 endpoints ending in `/openai/v1` use the Responses API. Legacy
 `https://<resource>.openai.azure.com/` endpoints also require `AZURE_OPENAI_API_VERSION`.
 Set `AZURE_OPENAI_TENANT_ID` or `AZURE_OPENAI_SUBSCRIPTION_ID` when the AI resource is in a
 different tenant from your default Azure CLI account. Without Azure OpenAI configuration, the
 app can still run in deterministic offline mode, but it will not generate AI-authored scripts.
+
+To route generation and embedding calls through an Azure API Management AI Gateway, configure
+both `AI_GATEWAY_ENDPOINT` and `AI_GATEWAY_SUBSCRIPTION_KEY`. The gateway endpoint replaces the
+direct Foundry endpoint for model calls, and the subscription key is sent in the
+`Ocp-Apim-Subscription-Key` header. Leave both values blank to use the direct Foundry connection.
 
 ### Troubleshooting Azure OpenAI authentication
 

@@ -203,23 +203,26 @@ def test_style_status_when_no_decks(client: TestClient, monkeypatch: pytest.Monk
     assert body["indexed_slides"] == 0
 
 
-def test_settings_round_trips_aoai_tenant_and_subscription(
+def test_settings_round_trips_aoai_deployments_tenant_and_subscription(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
     settings = client.get("/api/settings").json()["settings"]
     settings["aoai"]["endpoint"] = "https://example.services.ai.azure.com/openai/v1"
     settings["aoai"]["deployment"] = "gpt-test"
+    settings["aoai"]["embedding_deployment"] = "embedding-test"
     settings["aoai"]["tenant_id"] = "11111111-1111-1111-1111-111111111111"
     settings["aoai"]["subscription_id"] = "22222222-2222-2222-2222-222222222222"
 
     r = client.put("/api/settings", json=settings)
     assert r.status_code == 200, r.text
     saved = r.json()["settings"]["aoai"]
+    assert saved["embedding_deployment"] == "embedding-test"
     assert saved["tenant_id"] == "11111111-1111-1111-1111-111111111111"
     assert saved["subscription_id"] == "22222222-2222-2222-2222-222222222222"
 
     reloaded = client.get("/api/settings").json()["settings"]["aoai"]
+    assert reloaded["embedding_deployment"] == "embedding-test"
     assert reloaded["tenant_id"] == "11111111-1111-1111-1111-111111111111"
     assert reloaded["subscription_id"] == "22222222-2222-2222-2222-222222222222"
 
@@ -256,6 +259,53 @@ def test_settings_masks_api_key_and_preserves_it_on_unrelated_save(
     r3 = client.put("/api/settings", json=settings3)
     assert r3.status_code == 200, r3.text
     assert "AZURE_OPENAI_API_KEY" not in os.environ
+
+
+def test_settings_masks_and_preserves_gateway_subscription_key(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.delenv("AI_GATEWAY_ENDPOINT", raising=False)
+    monkeypatch.delenv("AI_GATEWAY_SUBSCRIPTION_KEY", raising=False)
+
+    settings = client.get("/api/settings").json()["settings"]
+    settings["aoai"]["gateway_endpoint"] = "https://example.azure-api.net/openai/v1"
+    settings["aoai"]["gateway_subscription_key"] = "gateway-secret"
+    response = client.put("/api/settings", json=settings)
+
+    assert response.status_code == 200, response.text
+    masked = response.json()["settings"]["aoai"]["gateway_subscription_key"]
+    assert masked not in ("", "gateway-secret")
+    assert "gateway-secret" not in response.text
+
+    settings2 = client.get("/api/settings").json()["settings"]
+    settings2["aoai"]["deployment"] = "gpt-updated"
+    response2 = client.put("/api/settings", json=settings2)
+    assert response2.status_code == 200, response2.text
+    assert os.environ["AI_GATEWAY_SUBSCRIPTION_KEY"] == "gateway-secret"
+
+    settings3 = client.get("/api/settings").json()["settings"]
+    settings3["aoai"]["gateway_endpoint"] = ""
+    settings3["aoai"]["gateway_subscription_key"] = ""
+    response3 = client.put("/api/settings", json=settings3)
+    assert response3.status_code == 200, response3.text
+    assert "AI_GATEWAY_ENDPOINT" not in os.environ
+    assert "AI_GATEWAY_SUBSCRIPTION_KEY" not in os.environ
+
+
+def test_settings_rejects_incomplete_gateway_configuration(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TUB_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.delenv("AI_GATEWAY_ENDPOINT", raising=False)
+    monkeypatch.delenv("AI_GATEWAY_SUBSCRIPTION_KEY", raising=False)
+    settings = client.get("/api/settings").json()["settings"]
+    settings["aoai"]["gateway_endpoint"] = "https://example.azure-api.net/openai/v1"
+
+    response = client.put("/api/settings", json=settings)
+
+    assert response.status_code == 400
+    assert "configured together" in response.json()["detail"]
 
 
 def test_settings_save_clears_memoized_aoai_client(

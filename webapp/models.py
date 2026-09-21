@@ -111,10 +111,13 @@ class SharePointSettings(BaseModel):
 class AOAISettings(BaseModel):
     endpoint: str = ""
     deployment: str = ""
+    embedding_deployment: str = ""
     api_version: str = ""
     tenant_id: str = ""
     subscription_id: str = ""
     api_key: str = ""
+    gateway_endpoint: str = ""
+    gateway_subscription_key: str = ""
 
 
 class AuthSettings(BaseModel):

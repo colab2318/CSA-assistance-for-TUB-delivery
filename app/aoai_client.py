@@ -72,12 +72,49 @@ def _is_foundry_v1_endpoint(endpoint: str) -> bool:
     return endpoint.rstrip("/").endswith("/openai/v1")
 
 
+def _gateway_config() -> tuple[str, str] | None:
+    endpoint = (os.getenv("AI_GATEWAY_ENDPOINT") or "").strip()
+    subscription_key = (os.getenv("AI_GATEWAY_SUBSCRIPTION_KEY") or "").strip()
+    if bool(endpoint) != bool(subscription_key):
+        raise AuthError(
+            "AI_GATEWAY_ENDPOINT and AI_GATEWAY_SUBSCRIPTION_KEY must be configured together"
+        )
+    return (endpoint, subscription_key) if endpoint else None
+
+
 @lru_cache(maxsize=1)
 def _client() -> tuple[AzureOpenAI | OpenAI, str, str, bool]:
-    endpoint = _require_env("AZURE_OPENAI_ENDPOINT")
     deployment = _require_env("AZURE_OPENAI_DEPLOYMENT")
     api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
+    gateway = _gateway_config()
+    endpoint = gateway[0] if gateway else _require_env("AZURE_OPENAI_ENDPOINT")
     foundry_v1 = _is_foundry_v1_endpoint(endpoint)
+
+    if gateway:
+        subscription_headers = {"Ocp-Apim-Subscription-Key": gateway[1]}
+        log.info("AOAI auth mode=apim_subscription_key endpoint=gateway deployment=set")
+        if foundry_v1:
+            return (
+                OpenAI(
+                    base_url=endpoint.rstrip("/"),
+                    default_headers=subscription_headers,
+                    _enforce_credentials=False,
+                ),
+                deployment,
+                "v1",
+                True,
+            )
+        return (
+            AzureOpenAI(
+                api_key=gateway[1],
+                azure_endpoint=endpoint,
+                api_version=api_version,
+                default_headers=subscription_headers,
+            ),
+            deployment,
+            api_version,
+            False,
+        )
 
     api_key = os.getenv("AZURE_OPENAI_API_KEY")
     if foundry_v1:
@@ -123,11 +160,9 @@ class AzureOpenAIChatClient:
                 kwargs: dict[str, object] = {
                     "model": self._deployment,
                     "instructions": system,
-                    "input": user,
+                    "input": f"Return the response as JSON.\n\n{user}",
                     "text": {"format": {"type": "json_object"}},
                 }
-                if not self._deployment.casefold().startswith("gpt-5"):
-                    kwargs["temperature"] = temperature
                 resp = self._client.responses.create(**kwargs)  # type: ignore[arg-type]
                 content = resp.output_text
             else:
@@ -181,8 +216,6 @@ class AzureOpenAIChatClient:
                     kwargs["instructions"] = instructions
                 if max_tokens is not None:
                     kwargs["max_output_tokens"] = max_tokens
-                if not self._deployment.casefold().startswith("gpt-5"):
-                    kwargs["temperature"] = temperature
                 response = self._client.responses.create(**kwargs)  # type: ignore[arg-type]
                 if not response.output_text:
                     raise GenerationError("AOAI returned empty content")
@@ -218,9 +251,7 @@ class AzureOpenAIEmbeddingsClient:
     def __init__(self, deployment: str | None = None) -> None:
         client, _, _, _ = _client()
         self._client = client
-        self._deployment = deployment or os.getenv(
-            "AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "text-embedding-3-small"
-        )
+        self._deployment = deployment or _require_env("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:

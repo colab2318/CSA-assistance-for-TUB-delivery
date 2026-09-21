@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from app.aoai_client import AzureOpenAIChatClient, _client
+from app.aoai_client import AzureOpenAIChatClient, AzureOpenAIEmbeddingsClient, _client
 from app.errors import AuthError, GenerationError
 
 
@@ -17,6 +17,47 @@ def test_missing_endpoint_raises_auth_error(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     monkeypatch.delenv("AZURE_OPENAI_DEPLOYMENT", raising=False)
     with pytest.raises(AuthError):
+        AzureOpenAIChatClient()
+
+
+def test_missing_embedding_deployment_raises_auth_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-test")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "FAKE-KEY-DO-NOT-LOG")
+    monkeypatch.delenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", raising=False)
+
+    with pytest.raises(AuthError, match="AZURE_OPENAI_EMBEDDING_DEPLOYMENT"):
+        AzureOpenAIEmbeddingsClient()
+
+
+def test_foundry_v1_gateway_uses_subscription_key_without_direct_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-test")
+    monkeypatch.setenv(
+        "AI_GATEWAY_ENDPOINT",
+        "https://example.azure-api.net/openai/v1",
+    )
+    monkeypatch.setenv("AI_GATEWAY_SUBSCRIPTION_KEY", "gateway-secret")
+
+    client = AzureOpenAIChatClient()
+
+    assert str(client._client.base_url) == "https://example.azure-api.net/openai/v1/"
+    assert client._client.default_headers["Ocp-Apim-Subscription-Key"] == "gateway-secret"
+    assert client._client.auth_headers == {}
+
+
+def test_gateway_endpoint_and_key_must_be_configured_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-test")
+    monkeypatch.setenv("AI_GATEWAY_ENDPOINT", "https://example.azure-api.net/openai/v1")
+    monkeypatch.delenv("AI_GATEWAY_SUBSCRIPTION_KEY", raising=False)
+
+    with pytest.raises(AuthError, match="must be configured together"):
         AzureOpenAIChatClient()
 
 
@@ -51,7 +92,7 @@ def test_foundry_v1_uses_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
         "AZURE_OPENAI_ENDPOINT",
         "https://example.services.ai.azure.com/openai/v1",
     )
-    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.4")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-6-astra")
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "FAKE-KEY-DO-NOT-LOG")  # noqa: S105
     client = AzureOpenAIChatClient()
     captured: dict[str, object] = {}
@@ -66,9 +107,9 @@ def test_foundry_v1_uses_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(client._client.responses, "create", fake_create)
 
     assert client.complete_json("system", "user") == '{"ok": true}'
-    assert captured["model"] == "gpt-5.4"
+    assert captured["model"] == "gpt-6-astra"
     assert captured["instructions"] == "system"
-    assert captured["input"] == "user"
+    assert captured["input"] == "Return the response as JSON.\n\nuser"
     assert captured["text"] == {"format": {"type": "json_object"}}
     assert "temperature" not in captured
 

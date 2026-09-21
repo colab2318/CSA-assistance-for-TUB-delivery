@@ -47,8 +47,9 @@ export interface SharePointSettings {
   tenant_id: string; subscription_id: string;
 }
 export interface AOAISettings {
-  endpoint: string; deployment: string; api_version: string;
+  endpoint: string; deployment: string; embedding_deployment: string; api_version: string;
   tenant_id: string; subscription_id: string; api_key: string;
+  gateway_endpoint: string; gateway_subscription_key: string;
 }
 export interface AuthSettings {
   mode: string; home_tenant_id: string; client_id: string;

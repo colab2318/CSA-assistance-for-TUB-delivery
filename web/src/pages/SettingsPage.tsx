@@ -5,7 +5,17 @@ const AUTH_MODES = ['interactive', 'azure_cli', 'managed_identity', 'service_pri
 
 const EMPTY: Settings = {
   sharepoint: { site_id: '', library: '', folder_path: '', tenant_id: '', subscription_id: '' },
-  aoai: { endpoint: '', deployment: '', api_version: '', tenant_id: '', subscription_id: '', api_key: '' },
+  aoai: {
+    endpoint: '',
+    deployment: '',
+    embedding_deployment: '',
+    api_version: '',
+    tenant_id: '',
+    subscription_id: '',
+    api_key: '',
+    gateway_endpoint: '',
+    gateway_subscription_key: '',
+  },
   auth: { mode: 'interactive', home_tenant_id: '', client_id: '' },
 };
 
@@ -82,18 +92,44 @@ export function SettingsPage({ onSaved }: Props) {
       )}
 
       <section className="border border-slate-200 rounded p-4 mb-4">
-        <h3 className="font-semibold mb-2">Azure OpenAI</h3>
-        {input('Endpoint', form.aoai.endpoint,
+        <h3 className="font-semibold mb-1">Microsoft Foundry model settings</h3>
+        <p className="text-xs text-slate-500 mb-3">
+          This app uses one model to write slide content and a separate embedding model to find
+          similar reference slides. Enter the exact deployment names shown in Foundry.
+        </p>
+        {input('Foundry resource endpoint URL', form.aoai.endpoint,
           v => setForm({ ...form, aoai: { ...form.aoai, endpoint: v } }),
           'https://<your-resource>.services.ai.azure.com/openai/v1')}
-        {input('Deployment', form.aoai.deployment,
-          v => setForm({ ...form, aoai: { ...form.aoai, deployment: v } }), 'gpt-4.1')}
-        {input('API version (legacy openai.azure.com endpoints only)', form.aoai.api_version,
-          v => setForm({ ...form, aoai: { ...form.aoai, api_version: v } }), '2024-10-21')}
-        {input('Tenant ID', form.aoai.tenant_id,
+        <div className="bg-slate-50 border border-slate-200 rounded p-3 mb-3">
+          <div className="text-sm font-semibold text-slate-800">1. Content generation model</div>
+          <p className="text-xs text-slate-500 mb-2">
+            Writes speaker notes and answers review-page questions. Use a chat or reasoning model.
+          </p>
+          {input('Generation deployment name', form.aoai.deployment,
+            v => setForm({ ...form, aoai: { ...form.aoai, deployment: v } }),
+            'for example: gpt-6-astra')}
+          {input('API version (legacy endpoints only)', form.aoai.api_version,
+            v => setForm({ ...form, aoai: { ...form.aoai, api_version: v } }),
+            'for example: 2024-10-21')}
+          <p className="text-xs text-slate-500 -mt-1">
+            Required only for legacy <code>openai.azure.com</code> endpoints. It is ignored for
+            Foundry endpoints ending in <code>/openai/v1</code>.
+          </p>
+        </div>
+        <div className="bg-slate-50 border border-slate-200 rounded p-3 mb-3">
+          <div className="text-sm font-semibold text-slate-800">2. Style matching model</div>
+          <p className="text-xs text-slate-500 mb-2">
+            Finds similar slides in reference decks. Deploy an embedding-capable model separately
+            in the same Foundry resource.
+          </p>
+          {input('Embedding deployment name', form.aoai.embedding_deployment,
+            v => setForm({ ...form, aoai: { ...form.aoai, embedding_deployment: v } }),
+            'for example: tub-embeddings')}
+        </div>
+        {input('Azure tenant ID', form.aoai.tenant_id,
           v => setForm({ ...form, aoai: { ...form.aoai, tenant_id: v } }),
           'GUID of the tenant that owns the AI resource')}
-        {input('Subscription ID', form.aoai.subscription_id,
+        {input('Azure subscription ID', form.aoai.subscription_id,
           v => setForm({ ...form, aoai: { ...form.aoai, subscription_id: v } }),
           'optional; alternative to tenant ID')}
         <p className="text-xs text-slate-500 -mt-1 mb-2">
@@ -107,6 +143,26 @@ export function SettingsPage({ onSaved }: Props) {
           {resp?.settings.aoai.api_key
             ? 'A key is already saved. Keep the masked value to leave it unchanged, or clear the field to remove it.'
             : 'Leave blank to authenticate with your signed-in Azure identity.'}
+        </p>
+      </section>
+
+      <section className="border border-slate-200 rounded p-4 mb-4">
+        <h3 className="font-semibold mb-1">Azure AI Gateway (optional)</h3>
+        <p className="text-xs text-slate-500 mb-3">
+          Route both model deployments through Azure API Management for centralized access
+          control, monitoring, quotas, and policies. Leave both fields blank to connect directly
+          to the Foundry resource above.
+        </p>
+        {input('AI Gateway endpoint URL', form.aoai.gateway_endpoint,
+          v => setForm({ ...form, aoai: { ...form.aoai, gateway_endpoint: v } }),
+          'https://<your-gateway>.azure-api.net/openai/v1')}
+        {input('API Management subscription key', form.aoai.gateway_subscription_key,
+          v => setForm({ ...form, aoai: { ...form.aoai, gateway_subscription_key: v } }),
+          'required when an AI Gateway endpoint is provided', 'password')}
+        <p className="text-xs text-slate-500 -mt-1">
+          {resp?.settings.aoai.gateway_subscription_key
+            ? 'A gateway key is already saved. Keep the masked value to leave it unchanged, or clear both gateway fields to disable the gateway.'
+            : 'The endpoint and subscription key must be provided together. The key is saved locally and never returned to the browser.'}
         </p>
       </section>
 

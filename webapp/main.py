@@ -371,10 +371,13 @@ _SETTINGS_ENV_MAP: dict[tuple[str, str], str] = {
     ("sharepoint", "subscription_id"): "SHAREPOINT_SUBSCRIPTION_ID",
     ("aoai", "endpoint"): "AZURE_OPENAI_ENDPOINT",
     ("aoai", "deployment"): "AZURE_OPENAI_DEPLOYMENT",
+    ("aoai", "embedding_deployment"): "AZURE_OPENAI_EMBEDDING_DEPLOYMENT",
     ("aoai", "api_version"): "AZURE_OPENAI_API_VERSION",
     ("aoai", "tenant_id"): "AZURE_OPENAI_TENANT_ID",
     ("aoai", "subscription_id"): "AZURE_OPENAI_SUBSCRIPTION_ID",
     ("aoai", "api_key"): "AZURE_OPENAI_API_KEY",
+    ("aoai", "gateway_endpoint"): "AI_GATEWAY_ENDPOINT",
+    ("aoai", "gateway_subscription_key"): "AI_GATEWAY_SUBSCRIPTION_KEY",
     ("auth", "mode"): "AUTH_MODE",
     ("auth", "home_tenant_id"): "AAD_TENANT_ID",
     ("auth", "client_id"): "AAD_CLIENT_ID",
@@ -385,6 +388,7 @@ _VALID_AUTH_MODES = {"interactive", "azure_cli", "managed_identity", "service_pr
 # Shown in place of a saved AOAI API key so the real secret never round-trips
 # to the browser. Submitting this unchanged leaves the stored key untouched.
 _SECRET_MASK = "\u2022" * 8
+_SECRET_ENV_KEYS = {"AZURE_OPENAI_API_KEY", "AI_GATEWAY_SUBSCRIPTION_KEY"}
 
 
 def _env_file_path() -> Path:
@@ -415,10 +419,15 @@ def _current_settings() -> Settings:
         "aoai": {
             "endpoint": g("AZURE_OPENAI_ENDPOINT"),
             "deployment": g("AZURE_OPENAI_DEPLOYMENT"),
+            "embedding_deployment": g("AZURE_OPENAI_EMBEDDING_DEPLOYMENT"),
             "api_version": g("AZURE_OPENAI_API_VERSION"),
             "tenant_id": g("AZURE_OPENAI_TENANT_ID"),
             "subscription_id": g("AZURE_OPENAI_SUBSCRIPTION_ID"),
             "api_key": _SECRET_MASK if g("AZURE_OPENAI_API_KEY") else "",
+            "gateway_endpoint": g("AI_GATEWAY_ENDPOINT"),
+            "gateway_subscription_key": (
+                _SECRET_MASK if g("AI_GATEWAY_SUBSCRIPTION_KEY") else ""
+            ),
         },
         "auth": {
             "mode": g("AUTH_MODE") or "interactive",
@@ -452,6 +461,13 @@ def put_settings(body: Settings) -> SettingsResponse:
             status_code=400,
             detail=f"auth.mode must be one of {sorted(_VALID_AUTH_MODES)}",
         )
+    gateway_endpoint = body.aoai.gateway_endpoint.strip()
+    gateway_key = body.aoai.gateway_subscription_key.strip()
+    if bool(gateway_endpoint) != bool(gateway_key):
+        raise HTTPException(
+            status_code=400,
+            detail="AI Gateway endpoint and subscription key must be configured together",
+        )
 
     try:
         from dotenv import set_key, unset_key
@@ -465,7 +481,7 @@ def put_settings(body: Settings) -> SettingsResponse:
     body_dict = body.model_dump()
     for (section, field), env_key in _SETTINGS_ENV_MAP.items():
         value = str(body_dict[section][field] or "").strip()
-        if env_key == "AZURE_OPENAI_API_KEY" and value == _SECRET_MASK:
+        if env_key in _SECRET_ENV_KEYS and value == _SECRET_MASK:
             continue  # unchanged -- never re-derive a real secret from its mask
         if value == "":
             # Remove the key entirely so callers fall back to defaults.
