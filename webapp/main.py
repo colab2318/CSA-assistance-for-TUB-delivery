@@ -9,15 +9,19 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.acr import ServiceTrend, analyze_acr_export, describe_trends, services_for_update
+from app.azure_updates import UpdatesIndex, fetch_azure_updates, format_for_prompt
 from app.decisions import (
     apply_overrides,
     build_decisions,
@@ -26,18 +30,41 @@ from app.decisions import (
     memory_path,
     save_decisions,
 )
-from app.errors import AuthError, InventoryError, SharePointError, TOCError
+from app.demo import DemoPlan, generate_demo_with_fallback
+from app.demo_docs import fetch_demo_documentation, fetch_official_source_documentation
+from app.demo_examples import (
+    DECK_EXTENSIONS,
+    TRANSCRIPT_EXTENSIONS,
+    DemoExample,
+    format_demo_examples,
+    load_demo_examples,
+    select_demo_examples,
+)
+from app.errors import (
+    ACRError,
+    AuthError,
+    GenerationError,
+    InventoryError,
+    SharePointError,
+    TOCError,
+)
 from app.inventory import CustomerInventory, inventory_from_csv
 from app.toc import load_toc_xlsx
 from app.topics import load_topic_map
 
-from . import history, jobs, customer_auth
+from . import customer_auth, history, jobs
 from .models import (
+    ACRServiceTrendDTO,
+    ACRSummaryDTO,
+    ACRTrendDTO,
     ChatRequest,
     ChatResponse,
     DecisionDTO,
     DecisionsRequest,
     DecisionsResponse,
+    DemoExamplesStatus,
+    DemoProposalRequest,
+    DemoProposalResponse,
     FetchRequest,
     HistoryItem,
     InventoryDTO,
@@ -51,7 +78,16 @@ from .models import (
     StyleStatus,
     UploadResponse,
 )
-from .paths import runs_dir, style_cache, style_dir, uploads_dir
+from .paths import (
+    LOCAL_OWNER,
+    demo_examples_cache,
+    demo_examples_dir,
+    owner_key,
+    style_cache,
+    style_dir,
+    user_runs_dir,
+    user_uploads_dir,
+)
 
 load_dotenv()
 # Also load the persistent .env on App Service so the Settings tab's writes
@@ -68,12 +104,85 @@ app = FastAPI(title="CSA TUB Assistant", version="0.1.0")
 _MAX_INVENTORY_CSV_BYTES = 10 * 1024 * 1024
 
 # Permissive CORS for the local Vite dev server (5173).
+_DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_DEV_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _allowed_hosts() -> list[str]:
+    """Host headers the API answers to; anything else (e.g. DNS rebinding) is refused."""
+    hosts = ["127.0.0.1", "localhost"]
+    for platform_host in ("WEBSITE_HOSTNAME", "CONTAINER_APP_HOSTNAME"):
+        if os.getenv(platform_host):
+            hosts.append(os.environ[platform_host])
+    hosts.extend(h.strip() for h in os.getenv("TUB_ALLOWED_HOSTS", "").split(",") if h.strip())
+    return hosts
+
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts())
+
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_ANONYMOUS_API_PATHS = {"/api/health"}
+_TRUTHY = {"1", "true", "yes"}
+
+
+def _hosted_sign_in_required() -> bool:
+    """App Service / Container Apps must sit behind built-in Entra ID authentication."""
+    if os.getenv("TUB_REQUIRE_SIGN_IN", "").strip().lower() in _TRUTHY:
+        return True
+    hosted = bool(os.getenv("WEBSITE_INSTANCE_ID") or os.getenv("CONTAINER_APP_NAME"))
+    return hosted and os.getenv("TUB_ALLOW_ANONYMOUS_HOSTED", "").strip().lower() not in _TRUTHY
+
+
+def _is_trusted_origin(origin: str, host: str) -> bool:
+    if origin in _DEV_ORIGINS:
+        return True
+    parsed = urlparse(origin)
+    return parsed.scheme in {"http", "https"} and parsed.netloc.casefold() == host.casefold()
+
+
+def current_owner(request: Request) -> str:
+    """Identify the CSA making the request so history, uploads and outputs stay private.
+
+    In hosted deployments the platform's built-in authentication strips any client-supplied
+    X-MS-CLIENT-PRINCIPAL-* headers and sets them for the signed-in user, so the Entra object
+    ID is trusted only there. The local single-user app is always the ``local`` owner.
+    """
+    if _hosted_sign_in_required():
+        oid = (request.headers.get("x-ms-client-principal-id") or "").strip().casefold()
+        if oid:
+            return f"entra:{oid}"
+    return LOCAL_OWNER
+
+
+@app.middleware("http")
+async def _request_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+    path = request.url.path
+    if path.startswith("/api/"):
+        # Hosted: App Service / Container Apps Authentication (Entra ID) must front the app. It
+        # strips client-supplied X-MS-CLIENT-PRINCIPAL-* headers and sets them for signed-in users.
+        if (
+            _hosted_sign_in_required()
+            and path not in _ANONYMOUS_API_PATHS
+            and not request.headers.get("x-ms-client-principal-id")
+        ):
+            return JSONResponse(
+                {"detail": "Sign-in required. Enable built-in authentication (Entra ID)."},
+                status_code=401,
+            )
+        # Block cross-site writes (e.g. a web page POSTing to the local API).
+        if request.method not in _SAFE_METHODS:
+            origin = request.headers.get("origin")
+            cross_site = request.headers.get("sec-fetch-site") == "cross-site"
+            if cross_site or (
+                origin and not _is_trusted_origin(origin, request.headers.get("host", ""))
+            ):
+                return JSONResponse({"detail": "cross-origin request blocked"}, status_code=403)
+    return await call_next(request)
 
 
 # ---------- helpers ----------
@@ -104,15 +213,49 @@ def _sharepoint_client():
     return sp, folder
 
 
-def _safe_local_path(p: str) -> Path:
-    """Whitelist: must live under runs/ or uploads/."""
+def _safe_local_path(p: str, owner: str) -> Path:
+    """Whitelist: must be a file directly inside ``owner``'s runs/ or uploads/ folder."""
     path = Path(p).resolve()
-    allowed = [runs_dir().resolve(), uploads_dir().resolve()]
-    if not any(str(path).startswith(str(a)) for a in allowed):
+    allowed = [user_runs_dir(owner).resolve(), user_uploads_dir(owner).resolve()]
+    if path.parent not in allowed:
         raise HTTPException(status_code=400, detail="path not in allowed working dirs")
     if not path.exists():
         raise HTTPException(status_code=404, detail="file not found")
     return path
+
+
+_UNSAFE_FILENAME_CHARS = re.compile(r"[\x00-\x1f<>:\"|?*]")
+
+
+def _safe_child(
+    folder: Path,
+    filename: str | None,
+    *,
+    suffixes: tuple[str, ...],
+    default: str | None = None,
+) -> Path:
+    """Return ``folder/<basename>`` for a client-supplied name, refusing anything else.
+
+    Directory components (either separator), drive letters, control characters and
+    reserved names are rejected so a crafted filename can never write outside ``folder``.
+    """
+    raw = (filename or default or "").strip()
+    name = re.split(r"[\\/]", raw)[-1].strip().rstrip(". ")
+    if (
+        not name
+        or name in {".", ".."}
+        or _UNSAFE_FILENAME_CHARS.search(name)
+        or Path(name).suffix.casefold() not in suffixes
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid file name; expected a {' or '.join(suffixes)} file",
+        )
+    base = folder.resolve()
+    target = (base / name).resolve()
+    if target.parent != base:
+        raise HTTPException(status_code=400, detail="invalid path")
+    return target
 
 
 _TENANT_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -266,6 +409,14 @@ def config() -> dict[str, object]:
 # ---------- customer-tenant OAuth (hosted-mode inventory) ----------
 
 _CUSTOMER_COOKIE = "tub_customer_session"
+_SAFE_RETURN_TO = re.compile(r"^/(?![/\\])[^\\\s]*$")
+
+
+def _safe_return_to(value: str | None) -> str:
+    """Only allow same-origin relative paths; '//host' and '/\\host' are open redirects."""
+    if not value or not _SAFE_RETURN_TO.match(value) or ":" in value.split("?", 1)[0]:
+        return "/"
+    return value
 
 
 @app.get("/api/customer/login")
@@ -281,7 +432,8 @@ def customer_login(tenant: str, return_to: str = "/") -> RedirectResponse:
         raise HTTPException(status_code=500, detail=str(e)) from e
     resp = RedirectResponse(url, status_code=302)
     # Stash the post-login return path in a short-lived cookie.
-    resp.set_cookie("tub_return_to", return_to, max_age=600, httponly=True, samesite="lax")
+    resp.set_cookie("tub_return_to", _safe_return_to(return_to), max_age=600,
+                    httponly=True, samesite="lax")
     return resp
 
 
@@ -291,17 +443,18 @@ def customer_callback(request: Request, code: str | None = None, state: str | No
                       ) -> RedirectResponse:
     if error:
         # Send the user back to the app with an error param. Never include token info.
-        return RedirectResponse(f"/?customer_auth_error={error}", status_code=302)
+        return RedirectResponse(
+            f"/?customer_auth_error={quote(error[:100], safe='')}", status_code=302
+        )
     if not code or not state:
         raise HTTPException(status_code=400, detail="missing code or state")
     try:
-        session_id, _sess = customer_auth.exchange_code(state, code)
+        session_id, _sess = customer_auth.exchange_code(state, code, current_owner(request))
     except AuthError as e:
-        return RedirectResponse(f"/?customer_auth_error={e}", status_code=302)
-    return_to = request.cookies.get("tub_return_to") or "/"
-    # Sanity: only allow same-origin redirects.
-    if not return_to.startswith("/"):
-        return_to = "/"
+        return RedirectResponse(
+            f"/?customer_auth_error={quote(str(e)[:200], safe='')}", status_code=302
+        )
+    return_to = _safe_return_to(request.cookies.get("tub_return_to"))
     resp = RedirectResponse(return_to + ("&" if "?" in return_to else "?") + "customer_auth=ok",
                             status_code=302)
     resp.set_cookie(
@@ -313,17 +466,19 @@ def customer_callback(request: Request, code: str | None = None, state: str | No
 
 
 @app.get("/api/customer/status")
-def customer_status(request: Request) -> dict[str, object]:
+def customer_status(request: Request, owner: str = Depends(current_owner)) -> dict[str, object]:
     sid = customer_auth.read_cookie(request.cookies.get(_CUSTOMER_COOKIE))
-    info = customer_auth.session_info(sid)
+    info = customer_auth.session_info(sid, owner)
     info["enabled"] = customer_auth.is_enabled()
     return info
 
 
 @app.post("/api/customer/logout")
-def customer_logout(request: Request, response: Response) -> dict[str, bool]:
+def customer_logout(
+    request: Request, response: Response, owner: str = Depends(current_owner)
+) -> dict[str, bool]:
     sid = customer_auth.read_cookie(request.cookies.get(_CUSTOMER_COOKIE))
-    customer_auth.logout(sid)
+    customer_auth.logout(sid, owner)
     response.delete_cookie(_CUSTOMER_COOKIE)
     return {"ok": True}
 
@@ -334,7 +489,9 @@ class _BYOTRequest(BaseModel):
 
 
 @app.post("/api/customer/arm-token")
-def customer_byot(req: _BYOTRequest, response: Response) -> dict[str, object]:
+def customer_byot(
+    req: _BYOTRequest, response: Response, owner: str = Depends(current_owner)
+) -> dict[str, object]:
     """Accept a user-pasted ARM access token (e.g. from `az account get-access-token`).
 
     No tenant app reg or admin consent is required: this uses a token the user
@@ -344,7 +501,7 @@ def customer_byot(req: _BYOTRequest, response: Response) -> dict[str, object]:
     if not customer_auth.is_byot_enabled():
         raise HTTPException(status_code=503, detail="BYOT disabled on this deployment")
     try:
-        session_id, sess = customer_auth.set_byot_token(req.token, req.tenant_id)
+        session_id, sess = customer_auth.set_byot_token(req.token, req.tenant_id, owner)
     except AuthError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     response.set_cookie(
@@ -403,6 +560,30 @@ def _env_file_path() -> Path:
     if os.getenv("WEBSITE_INSTANCE_ID"):
         return Path("/home/data/TUBAssistant/.env")
     return Path(__file__).resolve().parent.parent / ".env"
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_AI_HOST_SUFFIXES = (
+    "openai.azure.com",
+    "services.ai.azure.com",
+    "cognitiveservices.azure.com",
+    "azure-api.net",
+)
+
+
+def _approved_ai_host_suffixes() -> tuple[str, ...]:
+    extra = os.getenv("TUB_ALLOWED_AI_HOST_SUFFIXES", "")
+    return _AI_HOST_SUFFIXES + tuple(
+        s.strip().lstrip(".").casefold() for s in extra.split(",") if s.strip()
+    )
+
+
+def _is_approved_ai_endpoint(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    return parsed.scheme == "https" and any(
+        host.endswith(f".{suffix}") for suffix in _approved_ai_host_suffixes()
+    )
 
 
 def _current_settings() -> Settings:
@@ -468,6 +649,27 @@ def put_settings(body: Settings) -> SettingsResponse:
             status_code=400,
             detail="AI Gateway endpoint and subscription key must be configured together",
         )
+    # Customer content and credentials are sent to these endpoints: only accept HTTPS
+    # Azure AI / API Management hosts (extendable via TUB_ALLOWED_AI_HOST_SUFFIXES).
+    for label, endpoint in (
+        ("Foundry/Azure OpenAI endpoint", body.aoai.endpoint.strip()),
+        ("AI Gateway endpoint", gateway_endpoint),
+    ):
+        if endpoint and not _is_approved_ai_endpoint(endpoint):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{label} must be an https:// Azure AI or Azure API Management URL "
+                    f"(host ending in {', '.join(_approved_ai_host_suffixes())})"
+                ),
+            )
+    body_dict = body.model_dump()
+    for section_values in body_dict.values():
+        for value in section_values.values():
+            if isinstance(value, str) and _CONTROL_CHARS.search(value):
+                raise HTTPException(
+                    status_code=400, detail="settings values must not contain control characters"
+                )
 
     try:
         from dotenv import set_key, unset_key
@@ -478,7 +680,6 @@ def put_settings(body: Settings) -> SettingsResponse:
     if not env_path.exists():
         env_path.touch()
 
-    body_dict = body.model_dump()
     for (section, field), env_key in _SETTINGS_ENV_MAP.items():
         value = str(body_dict[section][field] or "").strip()
         if env_key in _SECRET_ENV_KEYS and value == _SECRET_MASK:
@@ -529,35 +730,95 @@ def list_sharepoint() -> SourceList:
 
 
 @app.post("/api/sources/sharepoint/fetch", response_model=UploadResponse)
-def fetch_sharepoint(req: FetchRequest) -> UploadResponse:
+def fetch_sharepoint(req: FetchRequest, owner: str = Depends(current_owner)) -> UploadResponse:
+    uploads = user_uploads_dir(owner)
     try:
         sp, folder = _sharepoint_client()
         files = sp.list_folder(folder)
         meta = next((f for f in files if f.name == req.name), None)
         if meta is None:
             raise HTTPException(status_code=404, detail="file not found in SharePoint folder")
-        local = sp.download(meta, uploads_dir() / meta.name)
+        local = sp.download(
+            meta, _safe_child(uploads, meta.name, suffixes=(".pptx",))
+        )
         toc_meta = sp.matching_toc(folder)
-        toc_path = sp.download(toc_meta, uploads_dir() / toc_meta.name) if toc_meta else None
+        toc_path = (
+            sp.download(toc_meta, _safe_child(uploads, toc_meta.name, suffixes=(".xlsx",)))
+            if toc_meta
+            else None
+        )
     except SharePointError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
     return UploadResponse(deck=str(local), toc=str(toc_path) if toc_path else None)
 
 
 @app.post("/api/sources/upload", response_model=UploadResponse)
-async def upload(deck: UploadFile, toc: UploadFile | None = None) -> UploadResponse:
-    deck_path = uploads_dir() / (deck.filename or "deck.pptx")
+async def upload(
+    deck: UploadFile,
+    toc: UploadFile | None = None,
+    owner: str = Depends(current_owner),
+) -> UploadResponse:
+    uploads = user_uploads_dir(owner)
+    deck_path = _safe_child(uploads, deck.filename, suffixes=(".pptx",), default="deck.pptx")
+    toc_target: Path | None = None
+    if toc is not None and toc.filename:
+        toc_target = _safe_child(uploads, toc.filename, suffixes=(".xlsx",))
     with deck_path.open("wb") as f:
         shutil.copyfileobj(deck.file, f)
     toc_path: Path | None = None
-    if toc is not None and toc.filename:
-        toc_path = uploads_dir() / toc.filename
+    if toc is not None and toc_target is not None:
+        toc_path = toc_target
         with toc_path.open("wb") as f:
             shutil.copyfileobj(toc.file, f)
     return UploadResponse(deck=str(deck_path), toc=str(toc_path) if toc_path else None)
 
 
 # ---------- decisions / inventory ----------
+
+_MAX_ACR_EXPORT_BYTES = 20 * 1024 * 1024
+
+
+def _acr_trends_from_dto(summary: ACRSummaryDTO) -> list[ServiceTrend]:
+    return [
+        ServiceTrend(
+            service=s.service,
+            status=s.status,
+            change_pct=s.change_pct,
+            recent_monthly=s.recent_monthly,
+            prior_monthly=s.prior_monthly,
+            latest_month_acr=s.latest_month_acr,
+        )
+        for s in summary.services
+    ]
+
+
+@app.post("/api/acr/upload", response_model=ACRSummaryDTO)
+async def upload_acr(file: UploadFile) -> ACRSummaryDTO:
+    """Analyze an MSXi ACR export in memory. The file and amounts are never stored or logged."""
+    name = file.filename or ""
+    if Path(name).suffix.casefold() not in {".csv", ".xlsx", ".xlsm"}:
+        raise HTTPException(status_code=400, detail="ACR export must be a .csv or .xlsx file")
+    content = await file.read(_MAX_ACR_EXPORT_BYTES + 1)
+    if len(content) > _MAX_ACR_EXPORT_BYTES:
+        raise HTTPException(status_code=413, detail="ACR export exceeds the 20 MB limit")
+    try:
+        analysis = analyze_acr_export(content, name)
+    except ACRError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    log.info(
+        "ACR export analyzed: services=%d recent_months=%d",
+        len(analysis.services),
+        len(analysis.recent_months),
+    )
+    return ACRSummaryDTO(
+        service_column=analysis.service_column,
+        period=analysis.period_label,
+        recent_months=[m.strftime("%b %Y") for m in analysis.recent_months],
+        prior_months=[m.strftime("%b %Y") for m in analysis.prior_months],
+        services=[ACRServiceTrendDTO(**vars(s)) for s in analysis.services],
+        excluded=analysis.excluded,
+        warnings=analysis.warnings,
+    )
 
 @app.post("/api/inventory/upload", response_model=InventoryDTO)
 async def upload_inventory(file: UploadFile) -> InventoryDTO:
@@ -581,19 +842,30 @@ async def upload_inventory(file: UploadFile) -> InventoryDTO:
     )
 
 @app.post("/api/decisions", response_model=DecisionsResponse)
-def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsResponse:
-    deck = _safe_local_path(req.deck)
+def compute_decisions(
+    req: DecisionsRequest, request: Request, owner: str = Depends(current_owner)
+) -> DecisionsResponse:
+    deck = _safe_local_path(req.deck, owner)
     entries = []
     if req.toc:
-        toc = _safe_local_path(req.toc)
+        toc = _safe_local_path(req.toc, owner)
         try:
             entries = load_toc_xlsx(toc)
-            if entries and any(not entry.slide_indices for entry in entries):
-                from app.pptx_io import load_deck, read_slides
+            if entries and any(
+                not entry.slide_indices or not entry.section for entry in entries
+            ):
+                from app.pptx_io import load_deck, read_slide_sections, read_slides
                 from app.toc import TocEntry, reconcile
-                slides = read_slides(load_deck(deck))
+                presentation = load_deck(deck)
+                slides = read_slides(presentation)
+                sections = read_slide_sections(presentation)
                 deck_entries = [
-                    TocEntry(slide.title, None, (slide.index,), source="deck")
+                    TocEntry(
+                        slide.title,
+                        sections.get(slide.index),
+                        (slide.index,),
+                        source="deck",
+                    )
                     for slide in slides if slide.title
                 ]
                 entries = reconcile(entries, deck_entries)
@@ -601,11 +873,20 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
             raise HTTPException(status_code=400, detail=f"TOC parse failed: {e}") from e
     if not entries:
         # No TOC -> synthesize one entry per slide so user can still review.
-        from app.pptx_io import load_deck, read_slides
+        from app.pptx_io import load_deck, read_slide_sections, read_slides
         from app.toc import TocEntry
-        slides = read_slides(load_deck(deck))
-        entries = [TocEntry(s.title or f"Slide {s.index + 1}", "Untitled", (s.index,), source="deck")
-                   for s in slides]
+        presentation = load_deck(deck)
+        slides = read_slides(presentation)
+        sections = read_slide_sections(presentation)
+        entries = [
+            TocEntry(
+                slide.title or f"Slide {slide.index}",
+                sections.get(slide.index),
+                (slide.index,),
+                source="deck",
+            )
+            for slide in slides
+        ]
 
     inv = req.inventory
     inventory = CustomerInventory(
@@ -621,7 +902,7 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
     customer_session_id = customer_auth.read_cookie(
         request.cookies.get(_CUSTOMER_COOKIE)
     ) if customer_auth.is_enabled() else None
-    customer_session = customer_auth.get_session(customer_session_id)
+    customer_session = customer_auth.get_session(customer_session_id, owner)
     has_oauth_session = customer_session is not None
     if customer_tenant and not (_inventory_enabled() or has_oauth_session):
         inventory_warning = (
@@ -647,7 +928,7 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
                 pass
             elif has_oauth_session and customer_session is not None:
                 def _token_provider() -> str:
-                    return customer_auth.get_arm_token(customer_session_id)[0]
+                    return customer_auth.get_arm_token(customer_session_id, owner)[0]
                 inventory = fetch_inventory(
                     token_provider=_token_provider,
                     customer_tenant_id=customer_session.tenant_id,
@@ -680,15 +961,28 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
 
     pkg = Path(__file__).parent.parent / "app" / "data" / "topic_map.yaml"
     topic_map = load_topic_map(pkg)
-    mem = memory_path(customer_tenant)
+    mem = memory_path(customer_tenant, owner_key(owner))
     prior = load_last_decisions(mem)
-    decisions = build_decisions(entries, topic_map, inventory, prior=prior)
+    acr_matches: dict[str, list[ServiceTrend]] = {}
+    if req.acr is not None:
+        trends = _acr_trends_from_dto(req.acr)
+        for entry in entries:
+            matched = services_for_update(entry.update_title, trends)
+            if matched:
+                acr_matches[entry.update_title] = matched
+    decisions = build_decisions(
+        entries, topic_map, inventory, prior=prior, consumption_titles=set(acr_matches)
+    )
     return DecisionsResponse(
         decisions=[
             DecisionDTO(
                 update_title=d.update_title, keep=d.keep, relevance=d.relevance,
                 matched_types=list(d.matched_types), slide_indices=list(d.slide_indices),
                 carried_over=d.carried_over, section=d.section,
+                acr_trends=[
+                    ACRTrendDTO(service=t.service, status=t.status, change_pct=t.change_pct)
+                    for t in acr_matches.get(d.update_title, [])
+                ],
             ) for d in decisions
         ],
         inventory=inv,
@@ -698,16 +992,257 @@ def compute_decisions(req: DecisionsRequest, request: Request) -> DecisionsRespo
 
 # ---------- run ----------
 
+@app.post("/api/demos/propose", response_model=DemoProposalResponse)
+def propose_demo(
+    req: DemoProposalRequest, owner: str = Depends(current_owner)
+) -> DemoProposalResponse:
+    deck = _safe_local_path(req.deck, owner)
+    from app.pptx_io import load_deck, read_slides
+
+    slides = read_slides(load_deck(deck))
+    by_index = {slide.index: slide for slide in slides}
+    selected = [by_index[index] for index in req.slide_indices if index in by_index]
+    if not selected:
+        raise HTTPException(status_code=400, detail="no valid source slides were selected")
+    if req.offline:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Verified demo setup requires online access to current official documentation. "
+                "Turn off Offline mode before generating demo slides."
+            ),
+        )
+
+    official_context = ""
+    documentation_context = ""
+    embedded_sources = [
+        url for slide in selected for url in slide.source_urls
+    ]
+    if req.toc:
+        from app.toc import load_toc_xlsx
+
+        toc_path = _safe_local_path(req.toc, owner)
+        try:
+            normalized_title = re.sub(
+                r"[^a-z0-9]+",
+                " ",
+                req.update_title.casefold(),
+            ).strip()
+            matching_entries = [
+                entry
+                for entry in load_toc_xlsx(toc_path)
+                if re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    entry.update_title.casefold(),
+                ).strip()
+                == normalized_title
+            ]
+            embedded_sources.extend(
+                url for entry in matching_entries for url in entry.source_urls
+            )
+        except TOCError as exc:
+            log.warning("demo TOC source extraction unavailable: %s", exc)
+    source_references = [
+        f"Current TUB deck: slide {slide.index} ({slide.title or req.update_title})"
+        for slide in selected
+    ]
+    source_references.append("https://azure.microsoft.com/en-us/updates/")
+    source_references.extend(
+        source for source in embedded_sources if source not in source_references
+    )
+    if not req.offline:
+        try:
+            update = UpdatesIndex.build(fetch_azure_updates()).lookup(req.update_title)
+            if update is not None:
+                official_context = format_for_prompt(update, max_chars=3000)
+                if update.url and update.url not in source_references:
+                    source_references.append(update.url)
+        except Exception as exc:
+            log.warning("demo grounding unavailable: %s", type(exc).__name__)
+        input_source_context, input_sources = fetch_official_source_documentation(
+            embedded_sources
+        )
+        documentation_context, learn_sources = fetch_demo_documentation(
+            req.update_title,
+            source_context="\n".join(
+                [
+                    *(slide.title for slide in selected if slide.title),
+                    *(slide.body for slide in selected if slide.body),
+                    official_context,
+                ]
+            ),
+        )
+        documentation_context = "\n\n".join(
+            context
+            for context in (input_source_context, documentation_context)
+            if context
+        )
+        source_references.extend(
+            source for source in input_sources if source not in source_references
+        )
+        source_references.extend(
+            source for source in learn_sources if source not in source_references
+        )
+        source_references = list(dict.fromkeys(source_references))
+
+    try:
+        from app.aoai_client import AzureOpenAIChatClient
+        client = AzureOpenAIChatClient()
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Azure OpenAI is required to build a verified demo setup from current official "
+                "documentation."
+            ),
+        ) from exc
+
+    examples = _select_demo_examples(
+        req.update_title,
+        "\n".join(
+            [
+                *(slide.title for slide in selected if slide.title),
+                *(slide.body for slide in selected if slide.body),
+                official_context,
+            ]
+        ),
+    )
+    try:
+        content, degraded = generate_demo_with_fallback(
+            client,
+            update_title=req.update_title,
+            slide_title=" / ".join(slide.title for slide in selected if slide.title),
+            slide_body="\n\n".join(slide.body for slide in selected),
+            existing_notes="\n\n".join(slide.existing_notes for slide in selected),
+            official_context=official_context,
+            customer_context=req.customer_context,
+            source_references=source_references,
+            documentation_context=documentation_context,
+            demo_examples=format_demo_examples(examples),
+        )
+    except GenerationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "A verified step-by-step lab could not be created from the official "
+                "documentation found for this topic. Generic setup steps were not exported. "
+                "Review the selected topic and retry after official procedural documentation "
+                "is available."
+            ),
+        ) from exc
+    return DemoProposalResponse(
+        plan=DemoPlan(
+            update_title=req.update_title,
+            source_slide_index=selected[-1].index,
+            content=content,
+        ),
+        degraded=degraded,
+        warning=None,
+        examples_used=[example.source for example in examples],
+    )
+
+
+def _load_demo_examples() -> list[DemoExample]:
+    return load_demo_examples(
+        [demo_examples_dir(), style_dir()],
+        cache_path=demo_examples_cache(),
+    )
+
+
+def _select_demo_examples(update_title: str, source_text: str) -> list[DemoExample]:
+    try:
+        return select_demo_examples(
+            _load_demo_examples(),
+            update_title=update_title,
+            source_text=source_text,
+        )
+    except Exception as exc:  # examples improve style but are optional
+        log.warning("demo examples unavailable: %s", type(exc).__name__)
+        return []
+
+
+# ---------- demo example library ----------
+
+_DEMO_EXAMPLE_EXTENSIONS = DECK_EXTENSIONS + TRANSCRIPT_EXTENSIONS
+
+
+@app.get("/api/demo-examples/status", response_model=DemoExamplesStatus)
+def demo_examples_status() -> DemoExamplesStatus:
+    folder = demo_examples_dir()
+    files = sorted(
+        p.name
+        for p in folder.iterdir()
+        if p.is_file()
+        and p.suffix.casefold() in _DEMO_EXAMPLE_EXTENSIONS
+        and p.name.casefold() != "readme.md"
+    )
+    try:
+        examples = _load_demo_examples()
+    except Exception as exc:  # status must still render
+        log.warning("demo example status unavailable: %s", type(exc).__name__)
+        examples = []
+    return DemoExamplesStatus(
+        examples_dir=str(folder),
+        files=files,
+        deck_examples=sum(1 for e in examples if e.kind == "deck"),
+        transcript_examples=sum(1 for e in examples if e.kind == "transcript"),
+    )
+
+
+def _demo_example_target(filename: str) -> Path:
+    name = Path(filename or "").name
+    if (
+        not name
+        or name in {".", ".."}
+        or name != filename
+        or Path(name).suffix.casefold() not in _DEMO_EXAMPLE_EXTENSIONS
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="upload a demo transcript or deck: " + ", ".join(_DEMO_EXAMPLE_EXTENSIONS),
+        )
+    folder = demo_examples_dir().resolve()
+    target = (folder / name).resolve()
+    if target.parent != folder:
+        raise HTTPException(status_code=400, detail="invalid path")
+    return target
+
+
+@app.post("/api/demo-examples/upload", response_model=DemoExamplesStatus)
+async def demo_examples_upload(file: UploadFile) -> DemoExamplesStatus:
+    target = _demo_example_target(file.filename or "")
+    with target.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    return demo_examples_status()
+
+
+@app.delete("/api/demo-examples/files/{filename}", response_model=DemoExamplesStatus)
+def demo_examples_delete(filename: str) -> DemoExamplesStatus:
+    target = _demo_example_target(filename)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="example not found")
+    try:
+        target.unlink()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"failed to delete file: {e}") from e
+    return demo_examples_status()
+
+
 @app.post("/api/runs", response_model=RunSubmitted)
-def submit_run(req: RunRequest) -> RunSubmitted:
-    deck = _safe_local_path(req.deck)
-    out_name = req.output_name or (deck.stem + " - Speaker Scripts.pptx")
-    out = runs_dir() / out_name
+def submit_run(req: RunRequest, owner: str = Depends(current_owner)) -> RunSubmitted:
+    deck = _safe_local_path(req.deck, owner)
+    out = _safe_child(
+        user_runs_dir(owner),
+        req.output_name or (deck.stem + " - Speaker Scripts.pptx"),
+        suffixes=(".pptx",),
+    )
 
     slide_filter: set[int] | None = None
     update_title_by_slide: dict[int, str] = {}
     hide_indices: set[int] = set()
     relevance_by_slide: dict[int, str] = {}
+    consumption_by_slide: dict[int, str] = {}
     counts = req.customer_resource_counts or {}
 
     def _fmt_relevant(types: list[str]) -> str:
@@ -728,10 +1263,19 @@ def submit_run(req: RunRequest) -> RunSubmitted:
                 hide_indices.update(d.slide_indices)
                 continue
             relevant_str = _fmt_relevant(list(d.matched_types))
+            consumption_str = describe_trends(
+                [
+                    ServiceTrend(t.service, t.status, t.change_pct, 0.0, None, 0.0)
+                    for t in d.acr_trends
+                ],
+                req.acr_period,
+            )
             for i in d.slide_indices:
                 update_title_by_slide[i] = d.update_title
                 if relevant_str:
                     relevance_by_slide[i] = relevant_str
+                if consumption_str:
+                    consumption_by_slide[i] = consumption_str
 
     customer_tenant = _normalize_tenant(req.customer_tenant)
     customer_hash: str | None = None
@@ -740,6 +1284,7 @@ def submit_run(req: RunRequest) -> RunSubmitted:
         customer_hash = "sha256:" + hashlib.sha256(customer_tenant.encode()).hexdigest()[:16]
 
     job_id = jobs.submit_run(
+        owner=owner,
         deck_in=deck,
         deck_out=out,
         slide_filter=slide_filter,
@@ -749,6 +1294,8 @@ def submit_run(req: RunRequest) -> RunSubmitted:
         update_title_by_slide=update_title_by_slide or None,
         relevance_by_slide=relevance_by_slide or None,
         hide_indices=hide_indices or None,
+        demo_plans=req.demos,
+        consumption_by_slide=consumption_by_slide or None,
     )
 
     # Persist the user's decisions for next time.
@@ -756,41 +1303,53 @@ def submit_run(req: RunRequest) -> RunSubmitted:
         from app.decisions import Decision
         decs = [Decision(d.update_title, d.keep, d.relevance, tuple(d.matched_types),
                          tuple(d.slide_indices), d.carried_over, d.section) for d in req.decisions]
-        save_decisions(memory_path(customer_tenant), decs)
+        save_decisions(memory_path(customer_tenant, owner_key(owner)), decs)
 
     return RunSubmitted(job_id=job_id)
 
 
 @app.get("/api/runs/{job_id}/events")
-async def run_events(job_id: str) -> EventSourceResponse:
-    if jobs.get_job(job_id) is None:
+async def run_events(job_id: str, owner: str = Depends(current_owner)) -> EventSourceResponse:
+    if jobs.get_job(job_id, owner) is None:
         raise HTTPException(status_code=404, detail="unknown job")
-    return EventSourceResponse(jobs.stream_events(job_id))
+    return EventSourceResponse(jobs.stream_events(job_id, owner))
+
+
+def _public_run(rec: dict[str, object]) -> dict[str, object]:
+    return {k: v for k, v in rec.items() if k != "owner"}
 
 
 @app.get("/api/runs/{job_id}")
-def run_status(job_id: str) -> dict[str, object]:
-    job = jobs.get_job(job_id)
+def run_status(job_id: str, owner: str = Depends(current_owner)) -> dict[str, object]:
+    job = jobs.get_job(job_id, owner)
     if job is None:
-        rec = history.get(job_id)
+        rec = history.get(job_id, owner)
         if rec is None:
             raise HTTPException(status_code=404, detail="unknown job")
-        return rec
+        return _public_run(rec)
     return {"id": job.id, "status": job.status, "result": job.result, "events": len(job.events)}
 
 
+def _owned_output(path: str | None, owner: str) -> Path | None:
+    """Only serve generated decks stored in the caller's own runs folder."""
+    if not path:
+        return None
+    p = Path(path).resolve()
+    return p if p.parent == user_runs_dir(owner).resolve() else None
+
+
 @app.get("/api/runs/{job_id}/download")
-def download_output(job_id: str) -> FileResponse:
-    job = jobs.get_job(job_id)
+def download_output(job_id: str, owner: str = Depends(current_owner)) -> FileResponse:
+    job = jobs.get_job(job_id, owner)
     out_path: str | None
     if job and job.result:
         out_path = job.result.get("output_path")  # type: ignore[assignment]
     else:
-        rec = history.get(job_id)
+        rec = history.get(job_id, owner)
         out_path = rec.get("output_path") if rec else None  # type: ignore[union-attr]
-    if not out_path:
+    p = _owned_output(out_path, owner)
+    if p is None:
         raise HTTPException(status_code=404, detail="output not ready")
-    p = Path(out_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="output file missing")
     return FileResponse(
@@ -801,14 +1360,15 @@ def download_output(job_id: str) -> FileResponse:
 
 
 @app.post("/api/runs/{job_id}/upload")
-def upload_output(job_id: str) -> dict[str, str]:
-    rec = history.get(job_id)
-    if not rec or not rec.get("output_path"):
+def upload_output(job_id: str, owner: str = Depends(current_owner)) -> dict[str, str]:
+    rec = history.get(job_id, owner)
+    output = _owned_output(rec.get("output_path") if rec else None, owner)  # type: ignore[arg-type]
+    if output is None:
         raise HTTPException(status_code=404, detail="output not ready")
     try:
         sp, folder = _sharepoint_client()
         gen_folder = (folder.rstrip("/") + "/Generated")
-        url = sp.upload(gen_folder, Path(rec["output_path"]))  # type: ignore[index]
+        url = sp.upload(gen_folder, output)
     except SharePointError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
     return {"webUrl": url}
@@ -817,24 +1377,27 @@ def upload_output(job_id: str) -> dict[str, str]:
 # ---------- history ----------
 
 @app.get("/api/history", response_model=list[HistoryItem])
-def list_history(limit: int = 50) -> list[HistoryItem]:
-    return [HistoryItem(**r) for r in history.list_recent(limit=limit)]
+def list_history(limit: int = 50, owner: str = Depends(current_owner)) -> list[HistoryItem]:
+    """Return only the signed-in CSA's runs."""
+    return [HistoryItem(**_public_run(r)) for r in history.list_recent(owner, limit=limit)]
 
 
 @app.delete("/api/history/{job_id}", status_code=204)
-def delete_history(job_id: str, delete_file: bool = True) -> None:
-    """Delete a run from history. When delete_file=true, also removes the output PPTX from disk."""
-    rec = history.get(job_id)
+def delete_history(
+    job_id: str, delete_file: bool = True, owner: str = Depends(current_owner)
+) -> None:
+    """Delete one of the caller's runs. When delete_file=true, also removes the output PPTX."""
+    rec = history.get(job_id, owner)
     if rec is None:
         raise HTTPException(status_code=404, detail="run not found")
-    if delete_file and rec.get("output_path"):
-        out = Path(rec["output_path"])
+    if delete_file:
+        out = _owned_output(rec.get("output_path"), owner)  # type: ignore[arg-type]
         try:
-            if out.is_file() and runs_dir() in out.parents:
+            if out is not None and out.is_file():
                 out.unlink()
         except OSError as e:
-            log.warning("failed to delete output file %s: %s", out.name, e)
-    history.delete(job_id)
+            log.warning("failed to delete output file %s: %s", out.name if out else "", e)
+    history.delete(job_id, owner)
     return None
 
 
@@ -859,9 +1422,7 @@ def style_status() -> StyleStatus:
 
 @app.post("/api/style/upload", response_model=StyleStatus)
 async def style_upload(file: UploadFile) -> StyleStatus:
-    if not file.filename or not file.filename.lower().endswith(".pptx"):
-        raise HTTPException(status_code=400, detail="must upload a .pptx")
-    dest = style_dir() / file.filename
+    dest = _safe_child(style_dir(), file.filename, suffixes=(".pptx",))
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
     return style_status()
@@ -921,7 +1482,9 @@ _CHAT_SYSTEM_PROMPT = (
     "You have access to:\n"
     "  * The list of TUB updates with relevance (HIGH/MEDIUM/LOW), matched Azure resource types, "
     "    slide counts, and current keep/remove state.\n"
-    "  * A redacted summary of the customer's Azure inventory (subscription count + top resource types).\n\n"
+    "  * A redacted summary of the customer's Azure inventory (subscription count + top resource types).\n"
+    "  * Optional per-update consumption trends from the customer's ACR export (direction and "
+    "percentage only; never discuss amounts).\n\n"
     "Your job:\n"
     "  - Answer questions about specific updates, why they were marked HIGH/MEDIUM/LOW, and which "
     "    customer resources they affect.\n"
@@ -969,9 +1532,10 @@ def _build_chat_context(req: ChatRequest) -> str:
                     break
                 mark = "KEEP" if d.keep else "drop"
                 matched = ", ".join(_friendly_type(m) for m in d.matched_types[:8]) or "—"
+                consumption = f" · consumption={d.consumption[:200]}" if d.consumption else ""
                 lines.append(
                     f"    [{mark}] {d.update_title} · relevance={d.relevance} · "
-                    f"slides={d.slide_count} · matched={matched}"
+                    f"slides={d.slide_count} · matched={matched}{consumption}"
                 )
                 shown += 1
         if shown < sum(len(v) for v in groups.values()):

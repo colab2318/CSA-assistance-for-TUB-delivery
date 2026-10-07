@@ -33,3 +33,7 @@ class GenerationError(TUBAssistantError):
 
 class InventoryError(TUBAssistantError):
     """Customer Azure inventory query failure."""
+
+
+class ACRError(TUBAssistantError):
+    """Customer Azure consumption (ACR) export could not be read or analyzed."""

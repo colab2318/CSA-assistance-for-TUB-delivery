@@ -23,13 +23,15 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlencode
 
 import httpx
 
 from app.errors import AuthError
+
+from .paths import LOCAL_OWNER
 
 log = logging.getLogger(__name__)
 
@@ -78,10 +80,16 @@ class _Session:
     expires_at: float          # epoch seconds
     user_display: Optional[str]
     user_email: Optional[str]
+    owner: str = LOCAL_OWNER
+    created_at: float = field(default_factory=time.time)
+    last_used_at: float = field(default_factory=time.time)
 
 
 # Session id (random opaque string) -> _Session. Process-local, ephemeral.
 _SESSIONS: dict[str, _Session] = {}
+# Server-enforced bounds; the browser cookie lifetime alone is not trusted.
+SESSION_MAX_AGE = 8 * 3600.0
+SESSION_IDLE_TIMEOUT = 3600.0
 # Short-lived state -> (tenant_id, code_verifier). Cleared on use.
 _PENDING: dict[str, tuple[str, str]] = {}
 _PENDING_TTL = 600.0  # 10 minutes
@@ -144,7 +152,7 @@ def build_authorize_url(customer_tenant: str) -> tuple[str, str]:
     return url, state
 
 
-def exchange_code(state: str, code: str) -> tuple[str, _Session]:
+def exchange_code(state: str, code: str, owner: str = LOCAL_OWNER) -> tuple[str, _Session]:
     """Exchange auth code for tokens. Returns (session_id, _Session)."""
     if state not in _PENDING:
         raise AuthError("invalid or expired state")
@@ -199,6 +207,7 @@ def exchange_code(state: str, code: str) -> tuple[str, _Session]:
         expires_at=time.time() + int(tok.get("expires_in", 3600)) - 60,
         user_display=display,
         user_email=email,
+        owner=owner,
     )
     session_id = secrets.token_urlsafe(24)
     _SESSIONS[session_id] = sess
@@ -237,15 +246,36 @@ def _refresh(sess: _Session) -> None:
     sess.expires_at = time.time() + int(tok.get("expires_in", 3600)) - 60
 
 
-def get_session(session_id: Optional[str]) -> Optional[_Session]:
+def _session_expired(sess: _Session, now: float) -> bool:
+    return (
+        now - sess.created_at > SESSION_MAX_AGE
+        or now - sess.last_used_at > SESSION_IDLE_TIMEOUT
+    )
+
+
+def _prune_sessions(now: float | None = None) -> None:
+    """Drop expired sessions so their access and refresh tokens leave memory."""
+    now = time.time() if now is None else now
+    for sid in [sid for sid, sess in _SESSIONS.items() if _session_expired(sess, now)]:
+        _SESSIONS.pop(sid, None)
+
+
+def get_session(session_id: Optional[str], owner: str = LOCAL_OWNER) -> Optional[_Session]:
+    """Return the session only for the CSA (owner) who created it."""
     if not session_id:
         return None
-    return _SESSIONS.get(session_id)
+    now = time.time()
+    _prune_sessions(now)
+    sess = _SESSIONS.get(session_id)
+    if sess is None or not hmac.compare_digest(sess.owner, owner):
+        return None
+    sess.last_used_at = now
+    return sess
 
 
-def get_arm_token(session_id: Optional[str]) -> tuple[str, str]:
+def get_arm_token(session_id: Optional[str], owner: str = LOCAL_OWNER) -> tuple[str, str]:
     """Return (access_token, tenant_id). Refreshes if near expiry."""
-    sess = get_session(session_id)
+    sess = get_session(session_id, owner)
     if sess is None:
         raise AuthError("no customer sign-in on this session")
     if time.time() >= sess.expires_at:
@@ -265,7 +295,11 @@ def _decode_jwt_claims(token: str) -> dict[str, object]:
         raise AuthError(f"could not decode token payload: {type(e).__name__}") from e
 
 
-def set_byot_token(token: str, tenant_id_hint: Optional[str] = None) -> tuple[str, _Session]:
+def set_byot_token(
+    token: str,
+    tenant_id_hint: Optional[str] = None,
+    owner: str = LOCAL_OWNER,
+) -> tuple[str, _Session]:
     """Validate a user-supplied ARM access token and stash it as a session.
 
     Validation:
@@ -313,6 +347,7 @@ def set_byot_token(token: str, tenant_id_hint: Optional[str] = None) -> tuple[st
         expires_at=float(exp) - 60,
         user_display=str(display) if display else None,
         user_email=str(email) if email else None,
+        owner=owner,
     )
     session_id = secrets.token_urlsafe(24)
     _SESSIONS[session_id] = sess
@@ -330,13 +365,13 @@ def read_cookie(value: Optional[str]) -> Optional[str]:
     return _verify_cookie(value)
 
 
-def logout(session_id: Optional[str]) -> None:
-    if session_id:
+def logout(session_id: Optional[str], owner: str = LOCAL_OWNER) -> None:
+    if session_id and get_session(session_id, owner) is not None:
         _SESSIONS.pop(session_id, None)
 
 
-def session_info(session_id: Optional[str]) -> dict[str, object]:
-    sess = get_session(session_id)
+def session_info(session_id: Optional[str], owner: str = LOCAL_OWNER) -> dict[str, object]:
+    sess = get_session(session_id, owner)
     if sess is None:
         return {"signed_in": False}
     return {

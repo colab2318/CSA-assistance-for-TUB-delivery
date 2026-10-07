@@ -40,16 +40,22 @@ def build_decisions(
     topic_map: dict[str, list[str]],
     inventory: CustomerInventory | None,
     prior: dict[str, bool] | None = None,
+    consumption_titles: set[str] | None = None,
 ) -> list[Decision]:
     """Score each TOC entry and produce a default Decision per Update Title.
 
     If `prior` (last-run decisions for this customer) contains the title, that value
     overrides the default and the decision is flagged carried_over=True.
+    Titles in `consumption_titles` match a service with current Azure consumption (ACR)
+    evidence, which is direct proof of use, so they are rated HIGH.
     """
     prior = prior or {}
+    consumption_titles = consumption_titles or set()
     out: list[Decision] = []
     for e in entries:
         match: TopicMatch = score(e.update_title, topic_map, inventory)
+        if e.update_title in consumption_titles and match.relevance != Relevance.HIGH:
+            match = TopicMatch(Relevance.HIGH, match.matched_types)
         if e.update_title in prior:
             keep = bool(prior[e.update_title])
             carried = True
@@ -80,12 +86,21 @@ def _hash_tenant(tenant_id: str) -> str:
     return hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
 
 
-def memory_path(customer_tenant_id: str | None) -> Path | None:
-    """Return the per-customer last_decisions.json path, or None when no tenant given."""
+def memory_path(
+    customer_tenant_id: str | None,
+    owner_key: str | None = None,
+) -> Path | None:
+    """Return the per-customer last_decisions.json path, or None when no tenant given.
+
+    ``owner_key`` isolates each signed-in user's remembered decisions in hosted deployments;
+    the local single-user app keeps the original location.
+    """
     if not customer_tenant_id:
         return None
-    base = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "TUBAssistant" / "customers"
-    return base / _hash_tenant(customer_tenant_id) / "last_decisions.json"
+    base = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "TUBAssistant"
+    if owner_key:
+        base = base / "users" / owner_key
+    return base / "customers" / _hash_tenant(customer_tenant_id) / "last_decisions.json"
 
 
 def load_last_decisions(path: Path | None) -> dict[str, bool]:

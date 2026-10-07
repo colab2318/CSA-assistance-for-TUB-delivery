@@ -15,6 +15,9 @@ from pptx import Presentation
 def env_localappdata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("AUTH_MODE", "interactive")
+    monkeypatch.setenv("TUB_ALLOWED_HOSTS", "testserver")
+    for key in ("WEBSITE_INSTANCE_ID", "CONTAINER_APP_NAME", "TUB_REQUIRE_SIGN_IN"):
+        monkeypatch.delenv(key, raising=False)
     # Block dotenv from auto-loading the developer's real .env during tests.
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False, raising=True)
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
@@ -104,6 +107,30 @@ def test_upload_then_decisions_then_offline_run(
     assert any(item["id"] == job_id for item in h)
 
 
+def test_offline_demo_proposal_requires_current_official_docs(
+    client: TestClient, deck_bytes: bytes
+) -> None:
+    uploaded = client.post(
+        "/api/sources/upload",
+        files={"deck": ("demo.pptx", deck_bytes,
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    ).json()
+    decisions = client.post("/api/decisions", json={"deck": uploaded["deck"]}).json()["decisions"]
+
+    proposed = client.post(
+        "/api/demos/propose",
+        json={
+            "deck": uploaded["deck"],
+            "update_title": decisions[0]["update_title"],
+            "slide_indices": decisions[0]["slide_indices"],
+            "offline": True,
+        },
+    )
+
+    assert proposed.status_code == 409, proposed.text
+    assert "current official documentation" in proposed.json()["detail"]
+
+
 def test_title_only_tub_export_maps_updates_to_deck_slides(
     client: TestClient, deck_bytes: bytes
 ) -> None:
@@ -132,6 +159,41 @@ def test_title_only_tub_export_maps_updates_to_deck_slides(
     decisions = response.json()["decisions"]
     assert [decision["update_title"] for decision in decisions] == ["Update One", "Update Three"]
     assert [decision["slide_indices"] for decision in decisions] == [[1], [3]]
+    assert [decision["section"] for decision in decisions] == ["Testing", "Testing"]
+
+
+def test_deck_sections_are_used_as_categories_without_toc(
+    client: TestClient,
+    deck_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uploaded = client.post(
+        "/api/sources/upload",
+        files={
+            "deck": (
+                "sectioned.pptx",
+                deck_bytes,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
+        },
+    ).json()
+    monkeypatch.setattr(
+        "app.pptx_io.read_slide_sections",
+        lambda _presentation: {
+            1: "AI + machine learning",
+            2: "Networking",
+            3: "Security",
+        },
+    )
+
+    response = client.post("/api/decisions", json={"deck": uploaded["deck"]})
+
+    assert response.status_code == 200, response.text
+    assert [decision["section"] for decision in response.json()["decisions"]] == [
+        "AI + machine learning",
+        "Networking",
+        "Security",
+    ]
 
 
 def test_offline_inventory_upload_drives_decision_relevance(client: TestClient) -> None:
@@ -329,3 +391,167 @@ def test_settings_save_clears_memoized_aoai_client(
     _, deployment_after, _, _ = aoai_client_cache()
     assert deployment_after == "gpt-new"
     aoai_client_cache.cache_clear()
+
+
+def test_demo_examples_library_upload_status_and_delete(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TUB_DEMO_EXAMPLES_DIR", str(tmp_path / "examples"))
+    transcript = (
+        "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nOpen the portal, search for the service, "
+        "select Create, enter a name, then run the sample request to show the result.\n"
+    )
+
+    uploaded = client.post(
+        "/api/demo-examples/upload",
+        files={"file": ("Recorded demo.vtt", transcript.encode(), "text/vtt")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    body = uploaded.json()
+    assert body["files"] == ["Recorded demo.vtt"]
+    assert body["transcript_examples"] == 1
+
+    rejected = client.post(
+        "/api/demo-examples/upload",
+        files={"file": ("payload.exe", b"MZ", "application/octet-stream")},
+    )
+    assert rejected.status_code == 400
+
+    deleted = client.delete("/api/demo-examples/files/Recorded%20demo.vtt")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["files"] == []
+    assert client.delete("/api/demo-examples/files/..%5Csecret.vtt").status_code == 400
+
+
+def test_online_demo_proposal_learns_from_selected_examples(
+    client: TestClient, deck_bytes: bytes, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import webapp.main as wm
+    from app.demo import fallback_demo
+
+    monkeypatch.chdir(tmp_path)
+    examples_dir = tmp_path / "examples"
+    examples_dir.mkdir()
+    monkeypatch.setenv("TUB_DEMO_EXAMPLES_DIR", str(examples_dir))
+    (examples_dir / "Update One walkthrough.txt").write_text(
+        "Update One demo: open the portal, select Create, enter a name, and run the sample.",
+        encoding="utf-8",
+    )
+    uploaded = client.post(
+        "/api/sources/upload",
+        files={"deck": ("demo.pptx", deck_bytes,
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    ).json()
+
+    def no_updates() -> list:
+        raise RuntimeError("offline test")
+
+    captured: dict[str, object] = {}
+
+    def fake_generate(client_: object, **kwargs: object) -> tuple:
+        captured.update(kwargs)
+        return fallback_demo(str(kwargs["update_title"])), False
+
+    monkeypatch.setattr(wm, "fetch_azure_updates", no_updates)
+    monkeypatch.setattr(wm, "fetch_official_source_documentation", lambda urls: ("", []))
+    monkeypatch.setattr(wm, "fetch_demo_documentation", lambda title, **_: ("", []))
+    monkeypatch.setattr("app.aoai_client.AzureOpenAIChatClient", lambda: object())
+    monkeypatch.setattr(wm, "generate_demo_with_fallback", fake_generate)
+
+    proposed = client.post(
+        "/api/demos/propose",
+        json={"deck": uploaded["deck"], "update_title": "Update One", "slide_indices": [1]},
+    )
+
+    assert proposed.status_code == 200, proposed.text
+    assert proposed.json()["examples_used"] == ["Update One walkthrough.txt"]
+    examples = captured["demo_examples"]
+    assert isinstance(examples, list) and len(examples) == 1
+    assert "transcript of a recorded demo video" in examples[0]
+
+
+def _acr_csv_for_last_six_months() -> bytes:
+    from datetime import date
+
+    today = date.today()
+    months = []
+    year, month = today.year, today.month
+    for _ in range(6):
+        month -= 1
+        if month == 0:
+            year, month = year - 1, 12
+        months.insert(0, f"{year}-{month:02d}")
+    lines = ["Service Name,Month,ACR"]
+    for index, label in enumerate(months):
+        lines.append(f"Azure App Service,{label},{1000 if index < 3 else 2500}")
+        lines.append(f"Storage,{label},800")
+    return "\n".join(lines).encode()
+
+
+def test_acr_export_drives_relevance_and_speaker_script_context(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webapp.main as wm
+
+    prs = Presentation()
+    for title in ("Generally Available: Azure App Service Premium v4", "Unrelated update"):
+        prs.slides.add_slide(prs.slide_layouts[5]).shapes.title.text = title
+    buf = io.BytesIO()
+    prs.save(buf)
+    deck = client.post(
+        "/api/sources/upload",
+        files={"deck": ("acr.pptx", buf.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    ).json()["deck"]
+
+    summary = client.post(
+        "/api/acr/upload", files={"file": ("acr.csv", _acr_csv_for_last_six_months(), "text/csv")}
+    )
+    assert summary.status_code == 200, summary.text
+    acr = summary.json()
+    trends = {s["service"]: s for s in acr["services"]}
+    assert trends["Azure App Service"]["status"] == "increasing"
+    assert trends["Storage"]["status"] == "stable"
+    assert " vs " in acr["period"]
+
+    decisions = client.post("/api/decisions", json={"deck": deck, "acr": acr}).json()["decisions"]
+    app_service = next(d for d in decisions if "App Service" in d["update_title"])
+    unrelated = next(d for d in decisions if d["update_title"] == "Unrelated update")
+    assert app_service["relevance"] == "HIGH" and app_service["keep"] is True
+    assert app_service["acr_trends"][0]["service"] == "Azure App Service"
+    assert "recent_monthly" not in app_service["acr_trends"][0]
+    assert unrelated["acr_trends"] == []
+
+    captured: dict[str, object] = {}
+
+    def fake_submit_run(**kwargs: object) -> str:
+        captured.update(kwargs)
+        return "job"
+
+    monkeypatch.setattr(wm.jobs, "submit_run", fake_submit_run)
+    run = client.post(
+        "/api/runs",
+        json={"deck": deck, "decisions": decisions, "offline": True,
+              "acr_period": acr["period"]},
+    )
+    assert run.status_code == 200, run.text
+    consumption = captured["consumption_by_slide"]
+    assert isinstance(consumption, dict)
+    text = consumption[app_service["slide_indices"][0]]
+    assert "Azure App Service consumption is increasing" in text
+    assert acr["period"] in text
+    assert "2500" not in text and "$" not in text
+
+
+def test_acr_upload_rejects_bad_files(client: TestClient) -> None:
+    wrong_type = client.post(
+        "/api/acr/upload", files={"file": ("acr.pdf", b"x", "application/pdf")}
+    )
+    unreadable = client.post(
+        "/api/acr/upload", files={"file": ("acr.csv", b"a,b\n1,2", "text/csv")}
+    )
+
+    assert wrong_type.status_code == 400
+    assert unreadable.status_code == 400
+    assert "could not find the ACR columns" in unreadable.json()["detail"]

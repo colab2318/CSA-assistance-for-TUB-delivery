@@ -32,6 +32,8 @@ dist/
 # Project
 assets/style/*.pptx
 assets/style/*.xlsx
+assets/demo_examples/*
+!assets/demo_examples/README.md
 runs/
 uploads/
 *.log

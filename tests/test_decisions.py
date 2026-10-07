@@ -99,3 +99,22 @@ def test_memory_path_none_when_no_tenant() -> None:
     assert memory_path(None) is None
     assert memory_path("") is None
     assert load_last_decisions(None) == {}
+
+
+def test_consumption_evidence_rates_update_high_and_keeps_it() -> None:
+    decisions = build_decisions(
+        _entries(), _map(), None, consumption_titles={"Cosmos DB news"}
+    )
+    by_title = {d.update_title: d for d in decisions}
+    assert by_title["Cosmos DB news"].relevance == "HIGH"
+    assert by_title["Cosmos DB news"].keep is True
+    assert by_title["AKS Automatic"].relevance == "MEDIUM"
+
+
+def test_prior_decision_still_overrides_consumption_default() -> None:
+    decisions = build_decisions(
+        _entries(), _map(), None, prior={"Cosmos DB news": False},
+        consumption_titles={"Cosmos DB news"},
+    )
+    cosmos = next(d for d in decisions if d.update_title == "Cosmos DB news")
+    assert cosmos.relevance == "HIGH" and cosmos.keep is False and cosmos.carried_over

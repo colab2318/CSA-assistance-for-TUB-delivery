@@ -8,10 +8,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .errors import TUBAssistantError
 from .azure_updates import UpdatesIndex, format_for_prompt
+from .demo import DemoPlan
+from .errors import TUBAssistantError
 from .generator import ChatClient, SlideContext, fallback, generate_with_fallback
-from .pptx_io import append_script, load_deck, read_slides, save_deck, set_slide_visibility
+from .pptx_io import (
+    add_demo_slides,
+    append_script,
+    load_deck,
+    read_slides,
+    save_deck,
+    set_slide_visibility,
+)
 from .style_index import EmbeddingsClient, StyleExemplar, StyleIndex
 
 log = logging.getLogger(__name__)
@@ -108,6 +116,7 @@ def run(
     updates_index: UpdatesIndex | None = None,
     relevance_by_slide: dict[int, str] | None = None,
     hide_indices: set[int] | None = None,
+    demo_plans: list[DemoPlan] | None = None,
 ) -> RunResult:
     """Generate Speaker Scripts for kept slides and write a new deck.
 
@@ -185,6 +194,8 @@ def run(
         for s in slides:
             set_slide_visibility(prs, s.index, show=(s.index not in hide_indices))
 
+    if demo_plans:
+        add_demo_slides(prs, demo_plans)
+
     save_deck(prs, deck_out)
     return result
-

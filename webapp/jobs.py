@@ -15,13 +15,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.errors import TUBAssistantError
 from app.azure_updates import UpdatesIndex, fetch_azure_updates
+from app.demo import DemoPlan
+from app.errors import TUBAssistantError
 from app.generator import SlideContext, fallback, generate_with_fallback
 from app.pipeline import RunResult, _azure_update_context, _compose_customer_context
-from app.pptx_io import append_script, load_deck, read_slides, save_deck, set_slide_visibility
+from app.pptx_io import (
+    add_demo_slides,
+    append_script,
+    load_deck,
+    read_slides,
+    save_deck,
+    set_slide_visibility,
+)
 
 from . import history
+from .paths import LOCAL_OWNER
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +45,7 @@ class JobEvent:
 @dataclass
 class Job:
     id: str
+    owner: str = LOCAL_OWNER
     status: str = "pending"  # pending | running | done | error
     events: list[JobEvent] = field(default_factory=list)
     cond: threading.Condition = field(default_factory=threading.Condition)
@@ -57,12 +67,15 @@ _JOBS: dict[str, Job] = {}
 _LOCK = threading.Lock()
 
 
-def get_job(job_id: str) -> Job | None:
-    return _JOBS.get(job_id)
+def get_job(job_id: str, owner: str) -> Job | None:
+    """Return the in-flight job only when it belongs to ``owner``."""
+    job = _JOBS.get(job_id)
+    return job if job is not None and job.owner == owner else None
 
 
 def submit_run(
     *,
+    owner: str,
     deck_in: Path,
     deck_out: Path,
     slide_filter: set[int] | None,
@@ -72,8 +85,10 @@ def submit_run(
     update_title_by_slide: dict[int, str] | None = None,
     relevance_by_slide: dict[int, str] | None = None,
     hide_indices: set[int] | None = None,
+    demo_plans: list[DemoPlan] | None = None,
+    consumption_by_slide: dict[int, str] | None = None,
 ) -> str:
-    job = Job(id=uuid.uuid4().hex)
+    job = Job(id=uuid.uuid4().hex, owner=owner)
     with _LOCK:
         _JOBS[job.id] = job
 
@@ -93,6 +108,7 @@ def submit_run(
             slides_skipped=0,
             status="running",
             errors=[],
+            owner=owner,
         )
         history.insert(rec)
         job.add("log", message=f"Loading deck: {deck_in.name}")
@@ -152,10 +168,14 @@ def submit_run(
             with_update_title = sum(
                 1 for s in kept if (update_title_by_slide or {}).get(s.index)
             )
+            with_consumption = sum(
+                1 for s in kept if (consumption_by_slide or {}).get(s.index)
+            )
             job.add("log",
                     message=f"Grounding: {with_update_title}/{len(kept)} slides have an "
                             f"update title, {with_relevance}/{len(kept)} have matched "
-                            f"customer resources")
+                            f"customer resources, {with_consumption}/{len(kept)} have an "
+                            f"ACR consumption trend")
 
             exemplars_by_idx: dict[int, list] = {}
             if client is not None and style_index is not None and embedder is not None and kept:
@@ -184,6 +204,7 @@ def submit_run(
                     title=s.title, body=s.body,
                     existing_notes=s.existing_notes, customer_context=per_slide_ctx,
                     update_title=upd_title,
+                    consumption_trend=(consumption_by_slide or {}).get(s.index, ""),
                     azure_update_context=_azure_update_context(
                         s.index, s.title, update_title_by_slide, updates_index
                     ),
@@ -242,6 +263,16 @@ def submit_run(
                 if hidden:
                     job.add("log", message=f"Hid {hidden} unchecked slide(s) in output deck")
 
+            if demo_plans:
+                created = add_demo_slides(prs, demo_plans)
+                visible = sum(1 for _, kind in created if kind == "visible")
+                setup = sum(1 for _, kind in created if kind == "setup")
+                job.add(
+                    "log",
+                    message=f"Added {visible} customer demo slide(s) and "
+                    f"{setup} presenter setup slide(s)",
+                )
+
             save_deck(prs, deck_out)
             job.result = {
                 "output_path": str(deck_out),
@@ -272,9 +303,9 @@ def submit_run(
     return job.id
 
 
-async def stream_events(job_id: str):
+async def stream_events(job_id: str, owner: str):
     """Async generator for SSE: yields events as soon as they're produced."""
-    job = get_job(job_id)
+    job = get_job(job_id, owner)
     if job is None:
         yield {"event": "error", "data": '{"message":"unknown job"}'}
         return

@@ -71,6 +71,74 @@ Open <http://127.0.0.1:8765> and follow this workflow:
 4. Review the HIGH, MEDIUM, and LOW relevance ratings and choose which updates to keep.
 5. Click **Run**, wait for processing to finish, and click **Download PPTX**.
 
+### Optional demo slides
+
+On **Review keep / remove**, enable **Include Demo** for any kept TUB update. The app proposes
+editable, source-grounded demo content for that topic. For each proposal you can:
+
+- generate both a clean customer-facing **Demo + topic title** slide and a presenter-only setup slide;
+- generate only the visible demo slide or only the setup instructions;
+- edit the scenario, flow, talking points, setup walkthrough, sources, and validation date;
+- regenerate one topic without changing other demo proposals;
+- exclude the proposal from the final export; and
+- keep the presenter setup slide hidden (the default) or explicitly unhide it.
+
+Presenter-only setup slides are labeled **CSA Demo Environment Setup – Presenter Only** and include
+access, environment preparation, sample data, validation, cost/cleanup, reset, troubleshooting,
+fallback, source, and “last validated” sections. Offline proposals deliberately flag product-specific
+commands, roles, SKUs, regions, and licensing for CSA validation instead of inventing them.
+In AOAI mode, the proposal service searches current Microsoft Learn content, identifies the Azure
+service from the update and source slides, and prioritizes official how-to, quickstart, playground,
+resource-creation, validation, troubleshooting, and cleanup pages for that service. The model receives
+those page excerpts as grounding and may use only URLs and commands present in that evidence. Every
+**Build and configure** action must explain how to perform the task with exact portal controls,
+fields and safe placeholder values, or with the complete source-backed command inline. High-level
+actions such as “open the documentation,” “provision the required resources,” or “create it using
+the supplied command” do not pass the buildable-lab quality gate. The walkthrough must cover both
+resource creation and configuration and contain at least ten executable actions. It must not
+stop after building dependencies or reference sample workloads/resources that were never created:
+multiple executable steps must configure the capability named by the selected TUB update, and one
+of the final steps must actually run, submit, open, or invoke the synthetic test against that
+capability. If a verified end-to-end walkthrough cannot be produced, the proposal fails visibly
+and no generic setup slide is exported. Retrieval and generation run from current source material
+for every topic; there are no topic-specific setup recipes.
+
+Grounding also includes official URLs embedded in the selected PPTX slides, presenter notes, and
+matching TOC row (including cell hyperlinks). The live Azure Updates catalog is refreshed hourly;
+the matching Azure Update and [Azure Updates](https://azure.microsoft.com/en-us/updates/) catalog are
+included with the input sources and dynamically discovered Microsoft Learn pages. Non-Microsoft URLs
+from the input files are not treated as authoritative setup evidence.
+The hidden slide shows a concise, high-contrast preparation checklist. Its **Demo Environment Setup
+Walkthrough** presenter notes retain the complete step-by-step instructions, commands, troubleshooting,
+sources, cleanup guidance, and validation items so detail is not lost or forced into unreadable text.
+The generator removes the template's unused body placeholder, applies one consistent numbering sequence,
+and prioritizes verified click-by-click portal actions in the on-slide **Key lab build steps** section.
+The selected topic's objective, scenario, prerequisites, demo flow, talking points, expected result,
+and fallback are written to the visible demo slide's **Demo Presenter Script** notes so they remain
+available to the CSA without covering the customer-facing slide artwork.
+When the source deck contains the standard **Demo Topic Slide** layout, the generator uses it
+directly. Each demo and its setup slide are inserted immediately after the selected update's final
+source slide rather than being appended to the end of the presentation.
+
+#### Learning from example demos
+
+Demo proposals learn how a TUB demo is shaped from example demos instead of hard-coded,
+topic-specific rules:
+
+- every slide that uses a layout whose name contains **Demo** in the reference decks on the
+  **Style** tab (for example a demo topic slide plus its *What's needed / Pre-create / Demo*
+  content slide and presenter hints); and
+- transcripts of recorded demo videos uploaded under **Style → Demo examples** (`.vtt`, `.srt`,
+  `.docx`, `.txt`, `.md`; download them from the video's **Transcript** pane), stored in
+  `assets/demo_examples` or the folder named by `TUB_DEMO_EXAMPLES_DIR`.
+
+For each topic, the most similar examples (by word overlap with the update and its slides) are
+given to the model as structure, granularity, pacing, and tone references. They are never
+evidence: product facts, commands, and URLs must still come from the update's source slides and
+current official documentation, and customer-facing text that copies more than eight
+consecutive words from an example is rejected and regenerated. The demo editor shows which
+examples were used.
+
 ### Offline customer inventory CSV
 
 Use this when the customer cannot provide access to their Azure tenant:
@@ -86,6 +154,51 @@ types and common Azure Portal friendly type names are supported. The app uses ag
 region, and subscription counts; it does not send resource names, IDs, resource groups, links,
 or subscription identifiers to the model. Use **Clear** to remove the imported inventory or
 select another CSV to replace it.
+
+### Consumption trends from an MSXi ACR export
+
+Add the customer's Azure Consumed Revenue (ACR) trend to relevance ratings and speaker notes:
+
+1. Export the customer's ACR by service and month from MSXi as `.csv` or `.xlsx` (up to 20 MB).
+2. On the Review page, choose the file under **MSXi ACR export (optional)**.
+3. Expand the **ACR consumption** summary to check the period, service trends, and any
+   excluded rows or warnings.
+4. Review the **Consumption** column, then continue with **Run**.
+
+The export layout is detected automatically:
+
+- **Service column:** the most specific named level available, preferring `Service Level 2`,
+  then `Service Name`, `Meter Category`, `Service Level 1`, and similar headers.
+- **Months:** either a month column (`Month`, `Fiscal Month`, `Date`) plus an ACR column
+  (`ACR`, `ACR ($)`, `$ ACR`, `Azure Consumed Revenue`), or one column per month. Labels
+  such as `FY26-Mar`, `FY26-M09`, `March 2026`, `Mar-26`, `2026-03`, and `202603` are
+  understood; fiscal years start in July.
+- Title rows above the header, currency symbols, thousands separators, and `(negative)`
+  values are handled. Total/subtotal rows are ignored.
+
+Trend method (per service):
+
+- Only complete months are used. The current and any future month are excluded, as are
+  months before a gap. A month is covered when the export contains any row for it; a
+  service with no row in a covered month counts as zero for that month.
+- The day-normalized average (ACR ÷ days) of the latest three complete months is compared
+  with the three months before. With fewer than six months, the windows shrink and a
+  warning is shown.
+- **Increasing / Dropping:** more than ±10% *and* a change of at least 100 per normalized
+  month. **New:** no prior usage. **Stable:** otherwise. **In use:** too little history
+  for a trend.
+
+An update matches a service when every significant word of the service name (ignoring
+"Azure"/"Microsoft") appears in the update title, or when the service's acronym does (for
+example, *Azure Kubernetes Service* → *AKS*). Matched updates are rated **HIGH** because
+consumption proves the customer uses the service. A remembered keep/remove decision still
+wins.
+
+Speaker notes speak directly to the customer, using only the trend direction and the rounded
+percentage. Growth is tied to the update's value, declines are stated neutrally without
+guessing the cause, and generated scripts that mention currency amounts are rejected and
+regenerated. The export is analyzed in memory and is never stored or logged on the server.
+Amounts are shown only in the Review page's summary in your browser.
 
 ## Auth modes
 
@@ -117,6 +230,44 @@ tub-assistant run --extra-topics ".\samples\customer_topics.yaml"
 ## Hosted web app — customer-tenant inventory
 
 The hosted Container App has two ways to read inventory from a customer's Azure tenant. Pick whichever the customer's admin allows.
+
+### Required: sign-in and host settings for hosted deployments
+
+Customer inventory, uploaded decks, generated decks, and settings are only served to signed-in
+users. On Azure Container Apps (`CONTAINER_APP_NAME`) and App Service (`WEBSITE_INSTANCE_ID`),
+every `/api/*` route except `/api/health` returns **401** unless the platform's built-in
+authentication (Entra ID) is enabled and has set `X-MS-CLIENT-PRINCIPAL-ID` for the request.
+Enable it with **Authentication → Add identity provider → Microsoft** and require
+authentication for unauthenticated requests.
+
+| Setting | Purpose |
+| --- | --- |
+| `TUB_ALLOWED_HOSTS` | Comma-separated extra Host names (custom domains, Docker hosts). The platform hostname and `localhost`/`127.0.0.1` are allowed automatically; other Host headers are rejected to block DNS rebinding. |
+| `TUB_REQUIRE_SIGN_IN=1` | Enforce the sign-in check on other hosts (for example plain Docker behind an authenticating proxy that sets `X-MS-CLIENT-PRINCIPAL-ID`). |
+| `TUB_ALLOW_ANONYMOUS_HOSTED=1` | Disable the hosted sign-in check. Not recommended; only for isolated test environments. |
+| `TUB_ALLOWED_AI_HOST_SUFFIXES` | Extra approved host suffixes for the Foundry/Azure OpenAI or AI Gateway endpoint (for example a custom APIM domain). By default only `https://` hosts under `openai.azure.com`, `services.ai.azure.com`, `cognitiveservices.azure.com`, and `azure-api.net` can be saved in Settings. |
+
+Cross-site write requests (a different `Origin`, or `Sec-Fetch-Site: cross-site`) are refused,
+uploaded file names are reduced to a safe base name inside the app's working folders, and ARM
+error details are returned and logged with subscription/object IDs and UPNs hashed. Customer
+sign-in sessions expire on the server after 8 hours, or after 1 hour without use.
+
+#### Per-user data in hosted deployments
+
+Each signed-in CSA (identified by the Entra object ID in `X-MS-CLIENT-PRINCIPAL-ID`) has a
+private workspace. Another user's run returns **404**, so its existence is not disclosed.
+
+| Private per user | Shared by the deployment |
+| --- | --- |
+| Run history, live progress, downloads, and SharePoint upload of outputs | Reference decks and demo examples on the **Style** tab (prior TUB material, not customer data) |
+| Uploaded decks/TOCs (`uploads/users/<key>/`) and generated decks (`runs/users/<key>/`) | Settings (AI endpoint and deployment configuration) |
+| Remembered keep/remove decisions per customer | |
+| Customer-tenant sign-in sessions and pasted ARM tokens | |
+
+`<key>` is a one-way hash of the user's identity. The identity header is trusted only when the
+platform sign-in check is enforced (see above). The local desktop app is a single `local` user
+whose existing history, uploads, and outputs stay where they were. Runs recorded before this
+change belong to that local user and are not visible to signed-in users of a hosted deployment.
 
 ### Option A — BYOT (paste-in ARM token, no admin consent)
 

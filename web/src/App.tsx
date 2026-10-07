@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, AppConfig } from './api';
+import { api, AppConfig, DemoPlan } from './api';
 import { SourcePicker } from './pages/SourcePicker';
 import { ReviewPage } from './pages/ReviewPage';
 import { RunPage } from './pages/RunPage';
@@ -20,6 +20,8 @@ export function App() {
   const [decisions, setDecisions] = useState<any[]>([]);
   const [customerContext, setCustomerContext] = useState<string>('');
   const [resourceCounts, setResourceCounts] = useState<Record<string, number>>({});
+  const [demos, setDemos] = useState<DemoPlan[]>([]);
+  const [acrPeriod, setAcrPeriod] = useState<string>('');
   const [jobId, setJobId] = useState<string | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
 
@@ -27,7 +29,7 @@ export function App() {
 
   const reset = () => {
     setStage('pick'); setSource(null); setDecisions([]);
-    setCustomerContext(''); setResourceCounts({}); setJobId(null);
+    setCustomerContext(''); setResourceCounts({}); setDemos([]); setAcrPeriod(''); setJobId(null);
   };
 
   return (
@@ -71,9 +73,10 @@ export function App() {
             inventoryEnabled={!!config?.inventory_enabled}
             customerAuthEnabled={!!config?.customer_auth_enabled}
             customerByotEnabled={!!config?.customer_byot_enabled}
-            onRun={(d, ctx, counts) => {
+            offline={!config?.aoai_configured}
+            onRun={(d, ctx, counts, demoPlans, period) => {
               setDecisions(d); setCustomerContext(ctx);
-              setResourceCounts(counts || {}); setStage('run');
+              setResourceCounts(counts || {}); setDemos(demoPlans); setAcrPeriod(period); setStage('run');
             }}
             onBack={() => setStage('pick')}
           />
@@ -85,6 +88,8 @@ export function App() {
             customerTenant={customerTenant}
             customerContext={customerContext}
             customerResourceCounts={resourceCounts}
+            demos={demos}
+            acrPeriod={acrPeriod}
             offline={!config?.aoai_configured}
             jobId={jobId}
             setJobId={setJobId}

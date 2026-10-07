@@ -31,6 +31,7 @@ _SENSITIVE_KEYS = {
 _GUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
+_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 
 
 def _hash(value: str) -> str:
@@ -38,7 +39,13 @@ def _hash(value: str) -> str:
 
 
 def _redact_str(value: str) -> str:
-    return _GUID_RE.sub(lambda m: _hash(m.group(0)), value)
+    value = _GUID_RE.sub(lambda m: _hash(m.group(0)), value)
+    return _EMAIL_RE.sub(lambda m: _hash(m.group(0).casefold()), value)
+
+
+def redact_text(value: str) -> str:
+    """Hash GUIDs (tenant/subscription/object IDs) and e-mail addresses/UPNs in free text."""
+    return _redact_str(value)
 
 
 def safe_log(obj: Any) -> Any:

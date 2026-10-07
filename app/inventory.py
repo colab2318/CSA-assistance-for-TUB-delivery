@@ -23,6 +23,7 @@ from tenacity import (
 )
 
 from .errors import InventoryError
+from .logging_utils import redact_text
 
 log = logging.getLogger(__name__)
 
@@ -193,15 +194,10 @@ def _arm_request(method: str, url: str, token: str, *, json: dict | None = None)
             log.info("ARM %s -> %d (transient)", _redact_url(url), resp.status_code)
             raise _TransientHTTPError(str(resp.status_code))
         if resp.status_code >= 400:
-            # Surface ARM error code/message so the UI banner is actionable.
-            detail = _extract_arm_error_detail(resp)
-            log.warning(
-                "ARM %s -> %d%s | raw=%s",
-                _redact_url(url),
-                resp.status_code,
-                detail,
-                (resp.text or "")[:800],
-            )
+            # Surface the ARM error code/message so the UI banner is actionable, with customer
+            # identifiers (subscription/object IDs, UPNs) hashed. Never log the raw body.
+            detail = redact_text(_extract_arm_error_detail(resp))
+            log.warning("ARM %s -> %d%s", _redact_url(url), resp.status_code, detail)
             raise InventoryError(f"ARM call failed ({resp.status_code}):{detail}")
         return resp
 
@@ -236,7 +232,7 @@ def _extract_arm_error_detail(resp: httpx.Response) -> str:
 
 
 def _redact_url(url: str) -> str:
-    return url.split("?", 1)[0]
+    return redact_text(url.split("?", 1)[0])
 
 
 def list_subscriptions(

@@ -115,3 +115,63 @@ def test_generate_rejects_verbatim_overlap_then_succeeds() -> None:
     assert out.customer_facing_explanation.startswith("Sentence one")
     assert len(client.calls) == 2
     assert "verbatim" in client.calls[1][1].lower() or "8 consecutive words" in client.calls[1][1]
+
+
+def _consumption_ctx() -> SlideContext:
+    return SlideContext(
+        title="Azure App Service update",
+        body="Body text",
+        consumption_trend=(
+            "Azure App Service consumption is increasing (+24%) "
+            "(day-normalized ACR, Jul\u2013Sep 2026 vs Apr\u2013Jun 2026)."
+        ),
+    )
+
+
+def test_consumption_trend_is_sent_and_voice_is_second_person() -> None:
+    payload = {
+        **VALID_PAYLOAD,
+        "practical_customer_example": "For customers already using App Service, this helps.",
+    }
+    client = FakeClient([json.dumps(payload)])
+
+    out = generate(client, _consumption_ctx(), [])
+
+    system, user = client.calls[0]
+    assert "CONSUMPTION_TREND" in system and "NEVER state" in system
+    assert "CONSUMPTION_TREND (the customer's own Azure consumption trend" in user
+    assert "increasing (+24%)" in user
+    assert out.practical_customer_example.startswith("Since you already use")
+
+
+def test_prompt_omits_consumption_block_when_absent() -> None:
+    client = FakeClient([json.dumps(VALID_PAYLOAD)])
+    generate(client, _ctx(), [])
+    assert "CONSUMPTION_TREND (the customer's own" not in client.calls[0][1]
+
+
+@pytest.mark.parametrize(
+    "leak",
+    ["You spend $12,400 a month on App Service.", "Usage grew to 15k USD per month."],
+)
+def test_currency_amounts_are_rejected_when_consumption_is_present(leak: str) -> None:
+    leaked = json.dumps({**VALID_PAYLOAD, "practical_customer_example": leak})
+    clean = json.dumps(
+        {**VALID_PAYLOAD, "practical_customer_example": "Your App Service usage grew 24%."}
+    )
+    client = FakeClient([leaked, clean])
+
+    out = generate(client, _consumption_ctx(), [])
+
+    assert len(client.calls) == 2
+    assert "currency amount" in client.calls[1][1]
+    assert "$" not in out.practical_customer_example
+
+
+def test_container_registry_acronym_is_not_treated_as_money() -> None:
+    text = "You can push images to ACR and spend less time on patching."
+    client = FakeClient([json.dumps({**VALID_PAYLOAD, "practical_customer_example": text})])
+
+    generate(client, _consumption_ctx(), [])
+
+    assert len(client.calls) == 1

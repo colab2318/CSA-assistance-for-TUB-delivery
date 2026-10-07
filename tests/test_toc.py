@@ -55,8 +55,27 @@ def test_load_tub_updates_export_with_title_and_category(tmp_path: Path) -> None
             "Networking",
             (),
             source="xlsx",
+            source_urls=("https://azure.microsoft.com/en-us/updates/?id=570025",),
         )
     ]
+
+
+def test_load_toc_collects_official_cell_hyperlinks(tmp_path: Path) -> None:
+    p = tmp_path / "updates.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Title", "Official documentation"])
+    ws.append(["Future Azure feature", "Microsoft Learn"])
+    ws["B2"].hyperlink = (
+        "https://learn.microsoft.com/en-us/azure/example-service/configure"
+    )
+    wb.save(str(p))
+
+    entries = load_toc_xlsx(p)
+
+    assert entries[0].source_urls == (
+        "https://learn.microsoft.com/en-us/azure/example-service/configure",
+    )
 
 
 def test_load_toc_missing_title_column_raises(tmp_path: Path) -> None:
@@ -77,6 +96,18 @@ def test_select_slides_all_when_no_titles() -> None:
     ]
     assert select_slides(entries, None) == {1, 2, 5}
     assert select_slides(entries, []) == {1, 2, 5}
+
+
+def test_reconcile_uses_deck_category_when_toc_category_is_missing() -> None:
+    xlsx_entries = [TocEntry("Future update", None, (), source="xlsx")]
+    deck_entries = [
+        TocEntry("Future update", "AI + machine learning", (12,), source="deck")
+    ]
+
+    entries = reconcile(xlsx_entries, deck_entries)
+
+    assert entries[0].section == "AI + machine learning"
+    assert entries[0].slide_indices == (12,)
 
 
 def test_select_slides_filters_case_insensitive() -> None:

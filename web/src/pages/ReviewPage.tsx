@@ -1,8 +1,273 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Decision, Inventory, CustomerAuthStatus, api } from '../api';
+import { AcrSummary, AcrTrend, Decision, DemoPlan, Inventory, CustomerAuthStatus, api } from '../api';
 import { Source } from '../App';
 
+const ACR_STYLE: Record<AcrTrend['status'], { label: string; className: string }> = {
+  increasing: { label: '↑', className: 'bg-green-100 text-green-800' },
+  new: { label: 'new', className: 'bg-green-100 text-green-800' },
+  stable: { label: '→', className: 'bg-sky-100 text-sky-800' },
+  dropping: { label: '↓', className: 'bg-amber-100 text-amber-900' },
+  current: { label: 'in use', className: 'bg-slate-100 text-slate-700' },
+};
+
+const formatPct = (pct: number | null) =>
+  pct === null ? '' : ` ${pct > 0 ? '+' : ''}${Math.round(pct)}%`;
+
+const acrText = (trends: AcrTrend[] = []) =>
+  trends.map(t => `${t.service} ${t.status}${formatPct(t.change_pct)}`).join('; ');
+
+function AcrBadges({ trends }: { trends?: AcrTrend[] }) {
+  if (!trends || trends.length === 0) return <span className="text-slate-400">—</span>;
+  return (
+    <div className="flex flex-col gap-1">
+      {trends.map(t => {
+        const style = ACR_STYLE[t.status] ?? ACR_STYLE.current;
+        return (
+          <span key={t.service} title={`${t.service}: ${t.status}${formatPct(t.change_pct)}`}
+            className={`inline-block rounded px-1.5 py-0.5 text-[11px] ${style.className}`}>
+            {style.label}{formatPct(t.change_pct)} {t.service}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+const money = (value: number) =>
+  value.toLocaleString(undefined, { maximumFractionDigits: 0 });
+
+function AcrSummaryPanel({ summary }: { summary: AcrSummary }) {
+  const counts = summary.services.reduce<Record<string, number>>((acc, s) => {
+    acc[s.status] = (acc[s.status] || 0) + 1;
+    return acc;
+  }, {});
+  return (
+    <details className="text-xs text-slate-700 border rounded p-2 bg-white">
+      <summary className="cursor-pointer">
+        ACR consumption: {summary.services.length} service(s) from <em>{summary.service_column}</em>
+        {summary.period && <> · {summary.period}</>}
+        {' · '}
+        {(['increasing', 'new', 'stable', 'dropping', 'current'] as const)
+          .filter(s => counts[s])
+          .map(s => `${counts[s]} ${s}`)
+          .join(', ')}
+      </summary>
+      <p className="mt-2 text-slate-500">
+        Day-normalized average of the latest complete months versus the same number of months
+        before; ±10% (and a material change) marks a trend. Amounts stay in this browser view —
+        speaker notes only receive the trend direction and percentage.
+      </p>
+      {[...summary.warnings, ...summary.excluded.map(e => `Excluded: ${e}`)].map(note => (
+        <div key={note} className="mt-1 text-amber-800">{note}</div>
+      ))}
+      <table className="mt-2 w-full">
+        <thead>
+          <tr className="text-left text-slate-500">
+            <th className="py-1">Service</th><th>Trend</th>
+            <th className="text-right">Recent avg / month</th>
+            <th className="text-right">Prior avg / month</th>
+            <th className="text-right">Latest month</th>
+          </tr>
+        </thead>
+        <tbody>
+          {summary.services.map(s => (
+            <tr key={s.service} className="border-t">
+              <td className="py-1">{s.service}</td>
+              <td><AcrBadges trends={[s]} /></td>
+              <td className="text-right">{money(s.recent_monthly)}</td>
+              <td className="text-right">{s.prior_monthly === null ? '—' : money(s.prior_monthly)}</td>
+              <td className="text-right">{money(s.latest_month_acr)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
+  );
+}
+
 type ChatMsg = { role: 'user' | 'assistant'; content: string };
+
+const demoKey = (decision: Decision) =>
+  `${decision.update_title}::${decision.slide_indices.join(',')}`;
+
+function ListEditor({
+  label, value, onChange, rows = 3,
+}: {
+  label: string;
+  value: string[];
+  onChange: (items: string[]) => void;
+  rows?: number;
+}) {
+  return (
+    <label className="block">
+      <span className="text-xs font-medium text-slate-700">{label}</span>
+      <textarea
+        value={value.join('\n')}
+        onChange={e => onChange(e.target.value.split('\n').map(v => v.trim()).filter(Boolean))}
+        rows={rows}
+        className="mt-1 w-full border rounded px-2 py-1 text-xs"
+      />
+    </label>
+  );
+}
+
+function DemoEditor({
+  plan, warning, examplesUsed, busy, onChange, onRegenerate, onRemove,
+}: {
+  plan: DemoPlan;
+  warning?: string;
+  examplesUsed?: string[];
+  busy: boolean;
+  onChange: (plan: DemoPlan) => void;
+  onRegenerate: () => void;
+  onRemove: () => void;
+}) {
+  const content = plan.content;
+  const setup = content.setup;
+  const textField = (
+    label: string,
+    value: string,
+    apply: (value: string) => void,
+    rows = 2,
+  ) => (
+    <label className="block">
+      <span className="text-xs font-medium text-slate-700">{label}</span>
+      <textarea
+        value={value}
+        onChange={e => apply(e.target.value)}
+        rows={rows}
+        className="mt-1 w-full border rounded px-2 py-1 text-xs"
+      />
+    </label>
+  );
+  const updateContent = (patch: Partial<typeof content>) =>
+    onChange({ ...plan, content: { ...content, ...patch } });
+  const updateSetup = (patch: Partial<typeof setup>) =>
+    updateContent({ setup: { ...setup, ...patch } });
+
+  return (
+    <details open className="bg-white border border-azure-200 rounded">
+      <summary className="cursor-pointer p-3 bg-azure-50 flex items-center justify-between">
+        <span className="font-semibold">{plan.update_title}</span>
+        <span className="text-xs text-slate-500">Demo preview &amp; editor</span>
+      </summary>
+      <div className="p-4 space-y-4">
+        {warning && (
+          <div className="text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded p-2">
+            {warning}
+          </div>
+        )}
+        {examplesUsed && examplesUsed.length > 0 && (
+          <div className="text-xs text-slate-600">
+            Structure and style learned from: {examplesUsed.join('; ')}
+          </div>
+        )}
+        <div className="grid md:grid-cols-4 gap-3 text-sm">
+          <label>
+            <span className="text-xs font-medium">Generate</span>
+            <select
+              value={plan.mode}
+              onChange={e => onChange({ ...plan, mode: e.target.value as DemoPlan['mode'] })}
+              className="mt-1 w-full border rounded px-2 py-1"
+            >
+              <option value="both">Visible + setup</option>
+              <option value="visible">Visible only</option>
+              <option value="setup">Setup only</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-2 pt-5">
+            <input
+              type="checkbox"
+              checked={plan.include_in_export}
+              onChange={e => onChange({ ...plan, include_in_export: e.target.checked })}
+            />
+            Include in final export
+          </label>
+          <label className="flex items-center gap-2 pt-5">
+            <input
+              type="checkbox"
+              checked={plan.setup_hidden}
+              disabled={plan.mode === 'visible'}
+              onChange={e => onChange({ ...plan, setup_hidden: e.target.checked })}
+            />
+            Hide setup slide
+          </label>
+          <div className="flex items-end justify-end gap-2">
+            <button
+              type="button"
+              onClick={onRegenerate}
+              disabled={busy}
+              className="text-xs px-2 py-1 border rounded hover:bg-slate-50 disabled:opacity-50"
+            >
+              {busy ? 'Regenerating…' : 'Regenerate topic'}
+            </button>
+            <button type="button" onClick={onRemove} className="text-xs text-red-700 underline">
+              Remove
+            </button>
+          </div>
+        </div>
+
+        <div className="border rounded p-3 space-y-3">
+          <div>
+            <div className="font-semibold text-sm">Demo presenter script (stored in notes)</div>
+            <div className="text-xs text-slate-500">
+              The visible slide contains only “Demo” and the TUB topic title. Keep these presenter
+              notes outcome-oriented, and never enter credentials, secrets, tenant IDs, or
+              subscription IDs.
+            </div>
+          </div>
+          <div className="grid md:grid-cols-2 gap-3">
+            {textField('Demo title', content.demo_title, value => updateContent({ demo_title: value }))}
+            {textField('Objective', content.objective, value => updateContent({ objective: value }))}
+            {textField('Customer value & expected outcome', content.customer_value,
+              value => updateContent({ customer_value: value }))}
+            {textField('Scenario / use case', content.scenario,
+              value => updateContent({ scenario: value }))}
+            <ListEditor label="Prerequisites (one per line)" value={content.prerequisites}
+              onChange={value => updateContent({ prerequisites: value })} />
+            <ListEditor label="Demo flow (one step per line)" value={content.demo_flow}
+              onChange={value => updateContent({ demo_flow: value })} rows={4} />
+            <ListEditor label="Recommended talking points" value={content.talking_points}
+              onChange={value => updateContent({ talking_points: value })} />
+            {textField('Expected result', content.expected_result,
+              value => updateContent({ expected_result: value }))}
+            {textField('Fallback approach', content.fallback_approach,
+              value => updateContent({ fallback_approach: value }))}
+          </div>
+        </div>
+
+        <details className="border rounded">
+          <summary className="cursor-pointer p-3 bg-slate-50 font-semibold text-sm">
+            CSA Demo Environment Setup – Presenter Only
+          </summary>
+          <div className="p-3 grid md:grid-cols-2 gap-3">
+            <ListEditor label="Prerequisites, checks & confirmations"
+              value={setup.required_access} onChange={value => updateSetup({ required_access: value })} />
+            <ListEditor label="Build & configure (creation and configuration actions only)"
+              value={setup.environment_steps} onChange={value => updateSetup({ environment_steps: value })} rows={6} />
+            <ListEditor label="Sample data / test resources"
+              value={setup.sample_data} onChange={value => updateSetup({ sample_data: value })} />
+            <ListEditor label="Commands, portal navigation & configuration values"
+              value={setup.commands_and_navigation}
+              onChange={value => updateSetup({ commands_and_navigation: value })} rows={4} />
+            <ListEditor label="Potential Azure cost & cleanup"
+              value={setup.cost_and_cleanup} onChange={value => updateSetup({ cost_and_cleanup: value })} />
+            <ListEditor label="Reset steps"
+              value={setup.reset_steps} onChange={value => updateSetup({ reset_steps: value })} />
+            <ListEditor label="Troubleshooting"
+              value={setup.troubleshooting} onChange={value => updateSetup({ troubleshooting: value })} rows={4} />
+            <ListEditor label="Screenshots / alternate demonstration path"
+              value={setup.alternate_path} onChange={value => updateSetup({ alternate_path: value })} />
+            <ListEditor label="Source references"
+              value={setup.sources} onChange={value => updateSetup({ sources: value })} />
+            {textField('Last validated', setup.last_validated,
+              value => updateSetup({ last_validated: value }), 1)}
+          </div>
+        </details>
+      </div>
+    </details>
+  );
+}
 
 function AssistantPanel({
   decisions, inventory, customerContext,
@@ -37,6 +302,7 @@ function AssistantPanel({
         matched_types: d.matched_types,
         slide_count: d.slide_indices.length,
         section: d.section,
+        consumption: acrText(d.acr_trends),
       }));
       const r = await api.chat({
         messages: next,
@@ -213,7 +479,8 @@ function AssistantPanel({
 
 export function ReviewPage({
   source, customerTenant, setCustomerTenant,
-  customerContext, setCustomerContext, inventoryEnabled, customerAuthEnabled, customerByotEnabled, onRun, onBack,
+  customerContext, setCustomerContext, inventoryEnabled, customerAuthEnabled, customerByotEnabled,
+  offline, onRun, onBack,
 }: {
   source: Source;
   customerTenant: string;
@@ -223,7 +490,14 @@ export function ReviewPage({
   inventoryEnabled: boolean;
   customerAuthEnabled: boolean;
   customerByotEnabled: boolean;
-  onRun: (decisions: Decision[], ctx: string, resourceCounts: Record<string, number>) => void;
+  offline: boolean;
+  onRun: (
+    decisions: Decision[],
+    ctx: string,
+    resourceCounts: Record<string, number>,
+    demos: DemoPlan[],
+    acrPeriod: string,
+  ) => void;
   onBack: () => void;
 }) {
   const [decisions, setDecisions] = useState<Decision[]>([]);
@@ -238,6 +512,15 @@ export function ReviewPage({
   const [byotErr, setByotErr] = useState<string | null>(null);
   const [offlineInventoryName, setOfflineInventoryName] = useState<string | null>(null);
   const [offlineInventoryBusy, setOfflineInventoryBusy] = useState(false);
+  const [acrSummary, setAcrSummary] = useState<AcrSummary | null>(null);
+  const [acrFileName, setAcrFileName] = useState<string | null>(null);
+  const [acrBusy, setAcrBusy] = useState(false);
+  const [demoSelected, setDemoSelected] = useState<Record<string, boolean>>({});
+  const [demoPlans, setDemoPlans] = useState<Record<string, DemoPlan>>({});
+  const [demoBusy, setDemoBusy] = useState<Record<string, boolean>>({});
+  const [demoWarnings, setDemoWarnings] = useState<Record<string, string>>({});
+  const [demoExamplesUsed, setDemoExamplesUsed] = useState<Record<string, string[]>>({});
+  const [demoErrors, setDemoErrors] = useState<Record<string, string>>({});
 
   const refreshAuthStatus = async () => {
     if (!customerAuthEnabled && !customerByotEnabled) return;
@@ -258,11 +541,16 @@ export function ReviewPage({
     }
   };
 
-  const load = async (uploadedInventory: Inventory | null = null) => {
+  const load = async (
+    uploadedInventory: Inventory | null = null,
+    acr: AcrSummary | null = acrSummary,
+  ) => {
     setLoading(true); setErr(null);
     try {
       const tenant = customerTenant.trim();
-      const r = await api.decisions(source.deck, source.toc, uploadedInventory ? null : (tenant || null), uploadedInventory);
+      const r = await api.decisions(
+        source.deck, source.toc, uploadedInventory ? null : (tenant || null), uploadedInventory, acr,
+      );
       setDecisions(r.decisions);
       setInventory(r.inventory);
       setInventoryWarning(r.inventory_warning);
@@ -294,13 +582,89 @@ export function ReviewPage({
     await load(null);
   };
 
+  const importAcr = async (file: File) => {
+    setAcrBusy(true); setErr(null);
+    try {
+      const summary = await api.uploadAcr(file);
+      setAcrSummary(summary);
+      setAcrFileName(file.name);
+      await load(offlineInventoryName ? inventory : null, summary);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setAcrBusy(false);
+    }
+  };
+
+  const clearAcr = async () => {
+    setAcrSummary(null);
+    setAcrFileName(null);
+    await load(offlineInventoryName ? inventory : null, null);
+  };
+
   useEffect(() => { load(); refreshAuthStatus(); /* on mount + when tenant cleared via Reload */ }, []);
 
-  const toggle = (i: number) =>
+  const proposeDemo = async (decision: Decision, preserveControls = false) => {
+    const key = demoKey(decision);
+    setDemoBusy(current => ({ ...current, [key]: true }));
+    setDemoErrors(current => ({ ...current, [key]: '' }));
+    try {
+      const response = await api.proposeDemo({
+        deck: source.deck,
+        toc: source.toc,
+        update_title: decision.update_title,
+        slide_indices: decision.slide_indices,
+        customer_context: customerContext,
+        offline,
+      });
+      setDemoPlans(current => {
+        const previous = current[key];
+        return {
+          ...current,
+          [key]: preserveControls && previous
+            ? {
+                ...response.plan,
+                mode: previous.mode,
+                include_in_export: previous.include_in_export,
+                setup_hidden: previous.setup_hidden,
+              }
+            : response.plan,
+        };
+      });
+      setDemoWarnings(current => ({
+        ...current,
+        [key]: response.warning || '',
+      }));
+      setDemoExamplesUsed(current => ({
+        ...current,
+        [key]: response.examples_used || [],
+      }));
+    } catch (e) {
+      setDemoErrors(current => ({ ...current, [key]: String(e) }));
+    } finally {
+      setDemoBusy(current => ({ ...current, [key]: false }));
+    }
+  };
+
+  const setDemoIncluded = (decision: Decision, selected: boolean) => {
+    const key = demoKey(decision);
+    setDemoSelected(current => ({ ...current, [key]: selected }));
+    if (selected && !demoPlans[key]) void proposeDemo(decision);
+  };
+
+  const toggle = (i: number) => {
+    const decision = decisions[i];
+    if (decision?.keep) {
+      setDemoIncluded(decision, false);
+    }
     setDecisions(ds => ds.map((d, idx) => idx === i ? { ...d, keep: !d.keep } : d));
+  };
 
   const allKept = decisions.every(d => d.keep);
-  const setAll = (v: boolean) => setDecisions(ds => ds.map(d => ({ ...d, keep: v })));
+  const setAll = (v: boolean) => {
+    setDecisions(ds => ds.map(d => ({ ...d, keep: v })));
+    if (!v) setDemoSelected({});
+  };
 
   const NO_CATEGORY = '(uncategorized)';
   const sectionOf = (d: Decision) => (d.section && d.section.trim()) || NO_CATEGORY;
@@ -326,6 +690,15 @@ export function ReviewPage({
   const setCategoryKeep = (category: string, v: boolean) => {
     if (!category) return;
     setDecisions(ds => ds.map(d => sectionOf(d) === category ? { ...d, keep: v } : d));
+    if (!v) {
+      setDemoSelected(current => {
+        const next = { ...current };
+        decisions.filter(d => sectionOf(d) === category).forEach(d => {
+          next[demoKey(d)] = false;
+        });
+        return next;
+      });
+    }
   };
 
   const totalSlides = useMemo(
@@ -482,6 +855,33 @@ export function ReviewPage({
               </div>
             )}
           </div>
+          <div className="mt-4 pt-3 border-t">
+            <div className="text-sm font-medium">MSXi ACR export (optional)</div>
+            <p className="mt-1 text-xs text-slate-500">
+              Azure consumed revenue by service and month (.csv or .xlsx). Adds consumption trends
+              to relevance and speaker notes. The file is analyzed in memory and never stored.
+            </p>
+            <input
+              type="file"
+              accept=".csv,.xlsx,.xlsm,text/csv"
+              disabled={acrBusy || loading}
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void importAcr(file);
+                e.currentTarget.value = '';
+              }}
+              className="mt-2 block w-full text-xs file:mr-3 file:border file:border-slate-300 file:rounded file:bg-white file:px-2 file:py-1"
+            />
+            {acrBusy && <div className="mt-1 text-xs text-slate-500">Analyzing ACR export...</div>}
+            {acrFileName && (
+              <div className="mt-2 flex items-center gap-2 text-xs">
+                <span className="text-green-700">Using {acrFileName}</span>
+                <button type="button" onClick={() => void clearAcr()} className="text-azure-700 underline">
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
         </label>
         <label className="block">
           <span className="text-sm font-medium">Customer context (sent to model)</span>
@@ -501,6 +901,7 @@ export function ReviewPage({
           <strong>Customer inventory is empty.</strong> {inventoryWarning}
         </div>
       )}
+      {acrSummary && <AcrSummaryPanel summary={acrSummary} />}
 
       {loading && <div>Loading decisions…</div>}
       {err && <div className="bg-red-100 text-red-800 p-3 rounded">{err}</div>}
@@ -589,6 +990,7 @@ export function ReviewPage({
                   </button>
                 </th>
                 <th className="p-2">Update</th>
+                <th className="p-2 w-28">Include Demo</th>
                 <th className="p-2 w-40">
                   <button onClick={() => onSort('category')} className="font-semibold hover:underline">
                     Category{arrow('category')}
@@ -600,6 +1002,7 @@ export function ReviewPage({
                     Relevance{arrow('relevance')}
                   </button>
                 </th>
+                <th className="p-2 w-44">Consumption</th>
                 <th className="p-2">
                   <button onClick={() => onSort('matched')} className="font-semibold hover:underline">
                     Matched{arrow('matched')}
@@ -615,6 +1018,18 @@ export function ReviewPage({
                     <input type="checkbox" checked={d.keep} onChange={() => toggle(i)} />
                   </td>
                   <td className="p-2">{d.update_title}</td>
+                  <td className="p-2 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label={`Include Demo for ${d.update_title}`}
+                      checked={!!demoSelected[demoKey(d)]}
+                      disabled={!d.keep}
+                      onChange={e => setDemoIncluded(d, e.target.checked)}
+                    />
+                    {demoBusy[demoKey(d)] && (
+                      <div className="text-[10px] text-slate-500">proposing…</div>
+                    )}
+                  </td>
                   <td className="p-2 text-xs text-slate-600">
                     <button
                       onClick={() => setCategoryFilter(sectionOf(d))}
@@ -629,6 +1044,7 @@ export function ReviewPage({
                     d.relevance === 'MEDIUM' ? 'text-amber-700' : 'text-slate-500'}`}>
                     {d.relevance}
                   </td>
+                  <td className="p-2"><AcrBadges trends={d.acr_trends} /></td>
                   <td className="p-2 text-xs">{d.matched_types.join(', ') || '—'}</td>
                   <td className="p-2 text-xs">{d.carried_over ? 'carried' : ''}</td>
                 </tr>
@@ -636,9 +1052,71 @@ export function ReviewPage({
             </tbody>
           </table>
 
+          {decisions.some(d => d.keep && demoSelected[demoKey(d)]) && (
+            <div className="space-y-3">
+              <div>
+                <h3 className="text-lg font-semibold">Demo slide proposals</h3>
+                <p className="text-xs text-slate-500">
+                  Review and edit every proposal. Setup slides are hidden by default and follow
+                  their customer-facing slide in the exported deck.
+                </p>
+              </div>
+              {decisions.filter(d => d.keep && demoSelected[demoKey(d)]).map(d => {
+                const key = demoKey(d);
+                const plan = demoPlans[key];
+                if (!plan) {
+                  return (
+                    <div key={key} className="border rounded p-3 text-sm">
+                      <div className="font-medium">{d.update_title}</div>
+                      {demoErrors[key] ? (
+                        <div className="mt-2 text-red-700">
+                          {demoErrors[key]}{' '}
+                          <button onClick={() => void proposeDemo(d)} className="underline">
+                            Retry
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-slate-500">Preparing proposal…</div>
+                      )}
+                    </div>
+                  );
+                }
+                return (
+                  <DemoEditor
+                    key={key}
+                    plan={plan}
+                    warning={demoWarnings[key]}
+                    examplesUsed={demoExamplesUsed[key]}
+                    busy={!!demoBusy[key]}
+                    onChange={updated =>
+                      setDemoPlans(current => ({ ...current, [key]: updated }))}
+                    onRegenerate={() => void proposeDemo(d, true)}
+                    onRemove={() => setDemoIncluded(d, false)}
+                  />
+                );
+              })}
+            </div>
+          )}
+
           <div className="flex justify-end">
-            <button onClick={() => onRun(decisions, customerContext, inventory?.resource_types || {})}
-              className="px-4 py-2 bg-azure-600 text-white rounded hover:bg-azure-700">
+            <button
+              onClick={() => {
+                const selectedPlans = decisions
+                  .filter(d => d.keep && demoSelected[demoKey(d)])
+                  .map(d => demoPlans[demoKey(d)])
+                  .filter((plan): plan is DemoPlan => !!plan);
+                onRun(
+                  decisions,
+                  customerContext,
+                  inventory?.resource_types || {},
+                  selectedPlans,
+                  acrSummary?.period || '',
+                );
+              }}
+              disabled={decisions.some(
+                d => d.keep && demoSelected[demoKey(d)] && !demoPlans[demoKey(d)],
+              )}
+              className="px-4 py-2 bg-azure-600 text-white rounded hover:bg-azure-700 disabled:bg-slate-300">
               Run →
             </button>
           </div>

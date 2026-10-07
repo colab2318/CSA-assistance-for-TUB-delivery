@@ -1,5 +1,21 @@
 // Tiny typed API client for the FastAPI backend.
 
+export type AcrStatus = 'increasing' | 'new' | 'stable' | 'dropping' | 'current';
+export interface AcrTrend { service: string; status: AcrStatus; change_pct: number | null; }
+export interface AcrServiceTrend extends AcrTrend {
+  recent_monthly: number;
+  prior_monthly: number | null;
+  latest_month_acr: number;
+}
+export interface AcrSummary {
+  service_column: string;
+  period: string;
+  recent_months: string[];
+  prior_months: string[];
+  services: AcrServiceTrend[];
+  excluded: string[];
+  warnings: string[];
+}
 export interface Decision {
   update_title: string;
   keep: boolean;
@@ -8,6 +24,55 @@ export interface Decision {
   slide_indices: number[];
   carried_over: boolean;
   section: string | null;
+  acr_trends?: AcrTrend[];
+}
+export type DemoMode = 'both' | 'visible' | 'setup';
+export interface DemoSetup {
+  required_access: string[];
+  environment_steps: string[];
+  sample_data: string[];
+  validation_steps: string[];
+  commands_and_navigation: string[];
+  cost_and_cleanup: string[];
+  reset_steps: string[];
+  troubleshooting: string[];
+  alternate_path: string[];
+  validation_required: string[];
+  sources: string[];
+  last_validated: string;
+}
+export interface DemoContent {
+  update_title: string;
+  demo_title: string;
+  objective: string;
+  customer_value: string;
+  scenario: string;
+  prerequisites: string[];
+  demo_flow: string[];
+  talking_points: string[];
+  expected_result: string;
+  fallback_approach: string;
+  setup: DemoSetup;
+}
+export interface DemoPlan {
+  update_title: string;
+  source_slide_index: number;
+  mode: DemoMode;
+  include_in_export: boolean;
+  setup_hidden: boolean;
+  content: DemoContent;
+}
+export interface DemoProposalResponse {
+  plan: DemoPlan;
+  degraded: boolean;
+  warning: string | null;
+  examples_used: string[];
+}
+export interface DemoExamplesStatus {
+  examples_dir: string;
+  files: string[];
+  deck_examples: number;
+  transcript_examples: number;
 }
 export interface Inventory {
   tenant_id_hash: string;
@@ -101,15 +166,30 @@ export const api = {
     const fd = new FormData(); fd.append('file', file);
     return fetch('/api/inventory/upload', { method: 'POST', body: fd }).then(j<Inventory>);
   },
-  decisions: (deck: string, toc: string | null, customer_tenant: string | null, inventory?: Inventory | null) =>
+  uploadAcr: (file: File) => {
+    const fd = new FormData(); fd.append('file', file);
+    return fetch('/api/acr/upload', { method: 'POST', body: fd }).then(j<AcrSummary>);
+  },
+  decisions: (deck: string, toc: string | null, customer_tenant: string | null,
+              inventory?: Inventory | null, acr?: AcrSummary | null) =>
     fetch('/api/decisions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ deck, toc, customer_tenant, inventory: inventory || null }),
+      body: JSON.stringify({ deck, toc, customer_tenant, inventory: inventory || null,
+                             acr: acr || null }),
     }).then(j<DecisionsResponse>),
+  proposeDemo: (body: {
+    deck: string; toc: string | null; update_title: string; slide_indices: number[];
+    customer_context: string; offline: boolean;
+  }) =>
+    fetch('/api/demos/propose', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(j<DemoProposalResponse>),
   runs: (body: { deck: string; decisions: Decision[]; customer_tenant: string | null;
                  customer_context: string; customer_resource_counts?: Record<string, number>;
-                 offline: boolean; output_name?: string }) =>
+                 offline: boolean; output_name?: string; demos?: DemoPlan[];
+                 acr_period?: string }) =>
     fetch('/api/runs', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -131,6 +211,14 @@ export const api = {
     fetch(`/api/style/decks/${encodeURIComponent(filename)}`, { method: 'DELETE' })
       .then(j<StyleStatus>),
   styleRebuild: () => fetch('/api/style/rebuild', { method: 'POST' }).then(j<{ indexed_slides: number }>),
+  demoExamplesStatus: () => fetch('/api/demo-examples/status').then(j<DemoExamplesStatus>),
+  demoExamplesUpload: (file: File) => {
+    const fd = new FormData(); fd.append('file', file);
+    return fetch('/api/demo-examples/upload', { method: 'POST', body: fd }).then(j<DemoExamplesStatus>);
+  },
+  demoExamplesDelete: (filename: string) =>
+    fetch(`/api/demo-examples/files/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      .then(j<DemoExamplesStatus>),
   getSettings: () => fetch('/api/settings').then(j<SettingsResponse>),
   putSettings: (s: Settings) =>
     fetch('/api/settings', {
@@ -143,7 +231,8 @@ export const api = {
   chat: (body: {
     messages: { role: 'user' | 'assistant'; content: string }[];
     decisions: { update_title: string; keep: boolean; relevance: string;
-                 matched_types: string[]; slide_count: number; section: string | null }[];
+                 matched_types: string[]; slide_count: number; section: string | null;
+                 consumption?: string }[];
     inventory: Inventory | null;
     customer_context: string;
   }) =>

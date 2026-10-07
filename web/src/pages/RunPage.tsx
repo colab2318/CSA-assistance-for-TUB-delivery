@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Decision, api } from '../api';
+import { Decision, DemoPlan, api } from '../api';
 import { Source } from '../App';
 
 interface SlidePreview { index: number; title: string; degraded: boolean; script: string; }
 
 export function RunPage({
-  source, decisions, customerTenant, customerContext, customerResourceCounts, offline, jobId, setJobId, onReset,
+  source, decisions, customerTenant, customerContext, customerResourceCounts, demos, acrPeriod, offline, jobId, setJobId, onReset,
 }: {
   source: Source;
   decisions: Decision[];
   customerTenant: string;
   customerContext: string;
   customerResourceCounts: Record<string, number>;
+  demos: DemoPlan[];
+  acrPeriod?: string;
   offline: boolean;
   jobId: string | null;
   setJobId: (id: string) => void;
@@ -37,6 +39,8 @@ export function RunPage({
           customer_tenant: customerTenant || null,
           customer_context: customerContext,
           customer_resource_counts: customerResourceCounts,
+          demos,
+          acr_period: acrPeriod || '',
           offline: useOffline,
         });
         setJobId(r.job_id);

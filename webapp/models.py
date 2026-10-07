@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from app.demo import DemoPlan
+
 
 class SourceListItem(BaseModel):
     name: str
@@ -38,6 +40,35 @@ class InventoryDTO(BaseModel):
     regions: dict[str, int]
 
 
+class ACRServiceTrendDTO(BaseModel):
+    service: str
+    status: str  # increasing | new | stable | dropping | current
+    change_pct: float | None = None
+    recent_monthly: float = 0.0
+    prior_monthly: float | None = None
+    latest_month_acr: float = 0.0
+
+
+class ACRSummaryDTO(BaseModel):
+    """Day-normalized ACR trends from an MSXi export. Held by the browser, never stored."""
+
+    service_column: str
+    period: str
+    recent_months: list[str]
+    prior_months: list[str]
+    services: list[ACRServiceTrendDTO]
+    excluded: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ACRTrendDTO(BaseModel):
+    """ACR trend of a service matched to one TUB update (no amounts)."""
+
+    service: str
+    status: str
+    change_pct: float | None = None
+
+
 class DecisionDTO(BaseModel):
     update_title: str
     keep: bool
@@ -46,6 +77,7 @@ class DecisionDTO(BaseModel):
     slide_indices: list[int]
     carried_over: bool
     section: str | None = None
+    acr_trends: list[ACRTrendDTO] = Field(default_factory=list)
 
 
 class DecisionsRequest(BaseModel):
@@ -53,6 +85,7 @@ class DecisionsRequest(BaseModel):
     toc: str | None = None
     customer_tenant: str | None = None
     inventory: InventoryDTO | None = None
+    acr: ACRSummaryDTO | None = None
 
 
 class DecisionsResponse(BaseModel):
@@ -69,6 +102,31 @@ class RunRequest(BaseModel):
     customer_context: str = ""
     customer_resource_counts: dict[str, int] = Field(default_factory=dict)
     offline: bool = False
+    demos: list[DemoPlan] = Field(default_factory=list)
+    acr_period: str = ""  # e.g. "Jul-Sep 2026 vs Apr-Jun 2026"
+
+
+class DemoProposalRequest(BaseModel):
+    deck: str
+    toc: str | None = None
+    update_title: str
+    slide_indices: list[int] = Field(min_length=1)
+    customer_context: str = ""
+    offline: bool = False
+
+
+class DemoProposalResponse(BaseModel):
+    plan: DemoPlan
+    degraded: bool
+    warning: str | None = None
+    examples_used: list[str] = Field(default_factory=list)
+
+
+class DemoExamplesStatus(BaseModel):
+    examples_dir: str
+    files: list[str]
+    deck_examples: int
+    transcript_examples: int
 
 
 class RunSubmitted(BaseModel):
@@ -150,6 +208,7 @@ class ChatContextDecision(BaseModel):
     matched_types: list[str] = Field(default_factory=list)
     slide_count: int = 0
     section: str | None = None
+    consumption: str = ""  # trend direction/percentage summary, never amounts
 
 
 class ChatRequest(BaseModel):

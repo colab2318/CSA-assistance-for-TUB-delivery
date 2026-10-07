@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 API_URL = "https://www.microsoft.com/releasecommunications/api/v2/azure"
 PAGE_SIZE = 100
 MAX_PAGES = 200  # hard ceiling to bound runtime; well above typical feed size
-CACHE_TTL = 24 * 3600  # 24 hours
+CACHE_TTL = 3600  # refresh hourly so newly published updates are available promptly
 HTTP_TIMEOUT = 30.0
 USER_AGENT = "TUBAssistant/1.0 (+azure-updates ground truth)"
 
@@ -65,7 +65,7 @@ def _strip_html(s: str) -> str:
     p = _Stripper()
     try:
         p.feed(s)
-    except Exception:  # noqa: BLE001 - never let a malformed HTML kill us
+    except Exception:
         return re.sub(r"<[^>]+>", " ", s)
     return re.sub(r"\s+", " ", "".join(p.parts)).strip()
 
@@ -108,7 +108,7 @@ def _read_cache(path: Path) -> tuple[list[dict], float] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data.get("items", []), float(data.get("fetched_at", 0))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("azure_updates cache unreadable: %s", type(e).__name__)
         return None
 
@@ -119,7 +119,7 @@ def _write_cache(path: Path, items: list[dict]) -> None:
             json.dumps({"fetched_at": time.time(), "items": items}, ensure_ascii=False),
             encoding="utf-8",
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("azure_updates cache write failed: %s", type(e).__name__)
 
 
@@ -190,7 +190,7 @@ def fetch_azure_updates(*, force: bool = False, cache_path: Path | None = None) 
         raw_items = _fetch_all_raw()
         _write_cache(path, raw_items)
         return [u for u in (_coerce(i) for i in raw_items) if u is not None]
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("azure_updates fetch failed (%s); using cache if available", type(e).__name__)
         if cached:
             items, _ = cached
@@ -212,7 +212,7 @@ class UpdatesIndex:
     _tokens: list[tuple[set[str], AzureUpdate]]
 
     @classmethod
-    def build(cls, updates: list[AzureUpdate]) -> "UpdatesIndex":
+    def build(cls, updates: list[AzureUpdate]) -> UpdatesIndex:
         by_norm: dict[str, AzureUpdate] = {}
         tokens: list[tuple[set[str], AzureUpdate]] = []
         for u in updates:

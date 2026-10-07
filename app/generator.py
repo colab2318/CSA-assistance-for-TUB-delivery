@@ -73,7 +73,24 @@ SYSTEM_PROMPT = (
     "truth: use its description to drive the Customer-Facing Explanation, and reflect "
     "its Status and GA date if you mention release timing. Do NOT invent or override "
     "any GA date, preview date, or status that contradicts AZURE_UPDATE_CONTEXT. If "
-    "AZURE_UPDATE_CONTEXT is missing, do not mention dates or status at all."
+    "AZURE_UPDATE_CONTEXT is missing, do not mention dates or status at all.\n"
+    "\n"
+    "CONSUMPTION_TREND, when present, is the customer's own Azure consumption (ACR) trend "
+    "for the services this update covers, from complete months and day-normalized. It "
+    "proves the customer uses those services, so speak directly to the customer ('you' / "
+    "'your') in the Practical Customer Example even without the 'Highly relevant' prefix. "
+    "For increasing or newly adopted usage, connect the update to that growth (scale, "
+    "performance, reliability, cost control). For decreasing usage, acknowledge it neutrally "
+    "and position the update as a reason to revisit or optimize that workload; NEVER "
+    "speculate about why usage changed. For stable usage, connect the update to their "
+    "current use. You may quote the rounded percentage exactly as given. NEVER state, "
+    "estimate, or imply currency amounts, spend, revenue, or bills, and never describe a "
+    "trend for a service that is not listed in CONSUMPTION_TREND."
+)
+
+_CURRENCY = re.compile(
+    r"[$€£¥]\s?\d|\b\d[\d,.]*\s?(?:k|m|mm|bn)?\s?(?:usd|eur|gbp|dollars?)\b",
+    re.IGNORECASE,
 )
 
 
@@ -89,6 +106,7 @@ class SlideContext:
     customer_context: str = ""
     azure_update_context: str = ""
     update_title: str = ""  # Specific announcement name from the deck's TOC, when known
+    consumption_trend: str = ""  # Customer ACR trend for this update's services (no amounts)
 
 
 def _build_user_prompt(ctx: SlideContext, exemplars: list[StyleExemplar]) -> str:
@@ -102,6 +120,13 @@ def _build_user_prompt(ctx: SlideContext, exemplars: list[StyleExemplar]) -> str
         if update_title
         else ""
     )
+    consumption = ctx.consumption_trend.strip()
+    consumption_line = (
+        f"CONSUMPTION_TREND (the customer's own Azure consumption trend for this update's "
+        f"services; use direction and percentage only, never amounts): <<<{consumption[:800]}>>>\n"
+        if consumption
+        else ""
+    )
     return (
         f"{update_line}"
         f"SLIDE_TITLE: <<<{ctx.title}>>>\n"
@@ -112,6 +137,7 @@ def _build_user_prompt(ctx: SlideContext, exemplars: list[StyleExemplar]) -> str
         f"status, and dates):\n<<<{azure_block[:2000]}>>>\n"
         f"CUSTOMER_CONTEXT (the customer's Azure inventory; weave any relevant items "
         f"into the Practical Customer Example): <<<{ctx.customer_context[:2000]}>>>\n"
+        f"{consumption_line}"
         f"STYLE_EXEMPLARS (mimic tone; do not copy >8 consecutive words):\n{ex_block}\n\n"
         "Anchor every section in PRIMARY_TOPIC. The Customer-Facing Explanation must "
         "name the specific feature/service, not just restate the slide title. If "
@@ -243,9 +269,28 @@ def generate(client: ChatClient, ctx: SlideContext, exemplars: list[StyleExempla
                 "Mimic tone only; do NOT copy more than 8 consecutive words."
             )
             continue
+        if ctx.consumption_trend.strip():
+            leaked = _CURRENCY.search(
+                " ".join([
+                    script.customer_facing_explanation,
+                    " ".join(script.key_benefits),
+                    script.practical_customer_example,
+                ])
+            )
+            if leaked is not None:
+                last_err = GenerationError("consumption amount in speaker script")
+                log.warning("attempt %d: currency/spend wording in consumption script", attempt)
+                user = (
+                    f"{base_user}\n\nPREVIOUS_ATTEMPT_ERROR (fix and retry):\n"
+                    "Your output mentioned a currency amount. Describe the consumption trend "
+                    "only as usage direction and the given percentage."
+                )
+                continue
         # When the slide has matched customer relevance, force second-person voice
         # deterministically. The schema validator runs again to keep bounds intact.
-        if ctx.customer_context.lstrip().startswith("Highly relevant to this slide's topic"):
+        if ctx.customer_context.lstrip().startswith(
+            "Highly relevant to this slide's topic"
+        ) or ctx.consumption_trend.strip():
             try:
                 script = _apply_second_person_voice(script)
             except ValidationError as e:
