@@ -23,10 +23,10 @@ from app.pipeline import RunResult, _azure_update_context, _compose_customer_con
 from app.pptx_io import (
     add_demo_slides,
     append_script,
+    apply_slide_visibility,
     load_deck,
     read_slides,
     save_deck,
-    set_slide_visibility,
 )
 
 from . import history
@@ -252,16 +252,9 @@ def submit_run(
                 if pool is not None:
                     pool.shutdown(wait=True)
 
-            # Visibility: hide unchecked slides; ensure kept stays visible (idempotent).
-            if hide_indices is not None:
-                hidden = 0
-                for s in slides:
-                    show = s.index not in hide_indices
-                    set_slide_visibility(prs, s.index, show=show)
-                    if not show:
-                        hidden += 1
-                if hidden:
-                    job.add("log", message=f"Hid {hidden} unchecked slide(s) in output deck")
+            hidden = apply_slide_visibility(prs, slides, hide_indices=hide_indices)
+            if hidden:
+                job.add("log", message=f"Hid {hidden} slide(s) in output deck")
 
             if demo_plans:
                 created = add_demo_slides(prs, demo_plans)

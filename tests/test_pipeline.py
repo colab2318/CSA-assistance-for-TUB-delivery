@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
+import pytest
 from pptx import Presentation
 
 from app.azure_updates import AzureUpdate, UpdatesIndex
@@ -16,6 +18,7 @@ from app.pipeline import (
     _workers,
     run,
 )
+from app.pptx_io import read_slides
 
 VALID_PAYLOAD = {
     "customer_facing_explanation": "Sentence one. Sentence two.",
@@ -79,6 +82,81 @@ def test_run_slide_filter_skips_unselected(tiny_deck: Path, tmp_path: Path) -> N
     assert res.slides_processed == 1
     assert res.slides_skipped == 1
     assert client.calls == 1
+
+
+@pytest.mark.parametrize("section_title", [
+    "Azure Retirements", "AI + machine learning", "Analytics", "Compute",
+    "Containers", "Databases", "Developer Tools", "DevOps", "Identity",
+    "Integration", "IoT", "Management and Governance", "Networking",
+    "Security", "Storage", "Web", "Q&A",
+])
+def test_run_retains_section_for_final_topics_and_always_retains_mandatory_slides(
+    tmp_path: Path, section_title: str,
+) -> None:
+    source = tmp_path / "section.pptx"
+    output = tmp_path / "kept.pptx"
+    removed = tmp_path / "removed.pptx"
+    titles = [
+        "Technical Update Briefing - Azure", section_title,
+        "Removed topic", "Kept topic", "Thank You!",
+    ]
+    original = Presentation()
+    for index, title in enumerate(titles, start=1):
+        slide = original.slides.add_slide(original.slide_layouts[5])
+        slide.shapes.title.text = title
+        slide.shapes.title.text_frame.paragraphs[0].font.bold = True
+        if index in (1, 2, 5):
+            slide.element.set("show", "0")
+    original.save(str(source))
+    source_bytes = source.read_bytes()
+    # The existing reader materializes empty run properties when inspecting hyperlinks.
+    read_slides(original)
+
+    result = run(source, output, client=None, slide_filter={4}, hide_indices={1, 2, 3, 5})
+
+    generated = Presentation(str(output))
+    assert [
+        slide.shapes.title.text
+        for slide in generated.slides if slide.element.get("show") != "0"
+    ] == [titles[0], titles[1], titles[3], titles[4]]
+    assert [slide.slide_id for slide in generated.slides] == [
+        slide.slide_id for slide in original.slides
+    ]
+    assert result.slides_processed == 1
+    assert result.slides_skipped == 4
+    assert source.read_bytes() == source_bytes
+    for before, after in zip(original.slides, generated.slides, strict=True):
+        original_xml = ElementTree.fromstring(before.element.xml)
+        generated_xml = ElementTree.fromstring(after.element.xml)
+        original_xml.attrib.pop("show", None)
+        generated_xml.attrib.pop("show", None)
+        assert ElementTree.tostring(generated_xml) == ElementTree.tostring(original_xml)
+
+    run(output, removed, client=None, slide_filter=set(), hide_indices={1, 2, 3, 4, 5})
+    assert [
+        slide.shapes.title.text
+        for slide in Presentation(str(removed)).slides if slide.element.get("show") != "0"
+    ] == [titles[0], titles[4]]
+
+
+def test_run_unhides_mandatory_slides_even_without_visibility_overrides(
+    tiny_deck: Path, tmp_path: Path,
+) -> None:
+    original = Presentation(str(tiny_deck))
+    for slide, title in zip(
+        original.slides, ("Technical Update Briefing - Azure", "Thank You!"), strict=True,
+    ):
+        slide.shapes.title.text = title
+        slide.element.set("show", "0")
+    original.save(str(tiny_deck))
+    output = tmp_path / "mandatory.pptx"
+
+    result = run(tiny_deck, output, client=None, slide_filter=set())
+
+    assert result.slides_processed == 0
+    assert all(
+        slide.element.get("show") != "0" for slide in Presentation(str(output)).slides
+    )
 
 
 def test_run_continues_past_failure_using_fallback(tiny_deck: Path, tmp_path: Path) -> None:

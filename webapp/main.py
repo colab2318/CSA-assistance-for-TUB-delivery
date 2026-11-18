@@ -25,6 +25,7 @@ from app.azure_updates import UpdatesIndex, fetch_azure_updates, format_for_prom
 from app.decisions import (
     apply_overrides,
     build_decisions,
+    clear_last_decisions,
     kept_slide_indices,
     load_last_decisions,
     memory_path,
@@ -59,6 +60,7 @@ from .models import (
     ACRTrendDTO,
     ChatRequest,
     ChatResponse,
+    CustomerMemoryRequest,
     DecisionDTO,
     DecisionsRequest,
     DecisionsResponse,
@@ -88,6 +90,7 @@ from .paths import (
     user_runs_dir,
     user_uploads_dir,
 )
+from .resource_graph_inventory import router as resource_graph_inventory_router
 
 load_dotenv()
 # Also load the persistent .env on App Service so the Settings tab's writes
@@ -904,7 +907,7 @@ def compute_decisions(
     ) if customer_auth.is_enabled() else None
     customer_session = customer_auth.get_session(customer_session_id, owner)
     has_oauth_session = customer_session is not None
-    if customer_tenant and not (_inventory_enabled() or has_oauth_session):
+    if customer_tenant and inventory is None and not (_inventory_enabled() or has_oauth_session):
         inventory_warning = (
             "Customer Azure inventory is disabled on this deployment. "
             "Sign in to the customer tenant or run the desktop app to enumerate."
@@ -988,6 +991,23 @@ def compute_decisions(
         inventory=inv,
         inventory_warning=inventory_warning,
     )
+
+
+@app.delete("/api/customer/decisions")
+def forget_customer_choices(
+    req: CustomerMemoryRequest, owner: str = Depends(current_owner),
+) -> dict[str, bool]:
+    tenant = _normalize_tenant(req.customer_tenant)
+    if not tenant:
+        raise HTTPException(status_code=400, detail="Customer tenant ID is required to forget saved choices.")
+    try:
+        cleared = clear_last_decisions(memory_path(tenant, owner_key(owner)))
+    except OSError as exc:
+        log.warning("failed to remove saved customer choices: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=500, detail="Could not remove saved choices. Please try again.",
+        ) from exc
+    return {"cleared": cleared}
 
 
 # ---------- run ----------
@@ -1573,6 +1593,8 @@ def chat(req: ChatRequest) -> ChatResponse:
 
 
 # ---------- static SPA mount (must be last) ----------
+
+app.include_router(resource_graph_inventory_router)
 
 _STATIC = Path(__file__).parent / "static"
 if _STATIC.exists():

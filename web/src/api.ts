@@ -128,7 +128,7 @@ export interface SettingsResponse {
   settings: Settings; env_path: string; env_exists: boolean;
 }
 
-async function j<T>(r: Response): Promise<T> {
+export async function j<T>(r: Response): Promise<T> {
   if (!r.ok) {
     const text = await r.text();
     let detail = text;
@@ -145,6 +145,11 @@ export const api = {
     `/api/customer/login?tenant=${encodeURIComponent(tenant)}&return_to=${encodeURIComponent(returnTo)}`,
   customerAuthLogout: () =>
     fetch('/api/customer/logout', { method: 'POST', credentials: 'same-origin' }).then(j<{ ok: boolean }>),
+  forgetCustomerChoices: (tenant: string) =>
+    fetch('/api/customer/decisions', {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+      body: JSON.stringify({ customer_tenant: tenant }),
+    }).then(j<{ cleared: boolean }>),
   customerAuthBYOT: (token: string, tenantId?: string) =>
     fetch('/api/customer/arm-token', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',

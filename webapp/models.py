@@ -80,6 +80,10 @@ class DecisionDTO(BaseModel):
     acr_trends: list[ACRTrendDTO] = Field(default_factory=list)
 
 
+class CustomerMemoryRequest(BaseModel):
+    customer_tenant: str
+
+
 class DecisionsRequest(BaseModel):
     deck: str  # local path returned from /sources/upload or /sources/fetch
     toc: str | None = None

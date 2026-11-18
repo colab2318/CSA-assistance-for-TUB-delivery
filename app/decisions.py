@@ -115,6 +115,16 @@ def load_last_decisions(path: Path | None) -> dict[str, bool]:
         return {}
 
 
+def clear_last_decisions(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def save_decisions(path: Path | None, decisions: list[Decision]) -> None:
     if path is None:
         return

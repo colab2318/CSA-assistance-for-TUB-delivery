@@ -15,10 +15,10 @@ from .generator import ChatClient, SlideContext, fallback, generate_with_fallbac
 from .pptx_io import (
     add_demo_slides,
     append_script,
+    apply_slide_visibility,
     load_deck,
     read_slides,
     save_deck,
-    set_slide_visibility,
 )
 from .style_index import EmbeddingsClient, StyleExemplar, StyleIndex
 
@@ -189,10 +189,7 @@ def run(
         if degraded:
             result.slides_degraded += 1
 
-    # Visibility: hide unchecked slides; ensure kept slides are visible (idempotent re-runs).
-    if hide_indices is not None:
-        for s in slides:
-            set_slide_visibility(prs, s.index, show=(s.index not in hide_indices))
+    apply_slide_visibility(prs, slides, hide_indices=hide_indices)
 
     if demo_plans:
         add_demo_slides(prs, demo_plans)

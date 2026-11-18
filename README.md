@@ -71,6 +71,29 @@ Open <http://127.0.0.1:8765> and follow this workflow:
 4. Review the HIGH, MEDIUM, and LOW relevance ratings and choose which updates to keep.
 5. Click **Run**, wait for processing to finish, and click **Download PPTX**.
 
+### Automatic section-title retention
+
+The review automatically checks each section title whenever any topic under it is
+selected. Its checkbox follows its topics rather than being independently editable.
+If all its topics are deselected, the section title is unchecked and hidden on export.
+This uses the final topic selections, not the initial recommendations. Section titles
+and mandatory slides do not count as topics.
+
+This applies to **Azure Retirements**, **AI + machine learning**, **Analytics**,
+**Compute**, **Containers**, **Databases**, **Developer Tools**, **DevOps**,
+**Identity**, **Integration**, **IoT**, **Management and Governance**, **Networking**,
+**Security**, **Storage**, **Web**, and **Q&A**.
+
+**Technical Update Briefing - Azure** and **Thank You!** are checked by default in
+the review and cannot be unchecked, including through bulk category or Select all
+actions. The same rules protect both web and direct pipeline exports, including
+input decks with hidden mandatory slides and TOCs that omit the title slides.
+
+The existing Remove behavior hides slides rather than deleting them. No slides
+are duplicated or reordered, and no slide content, design, or formatting is
+changed by these rules. Regular topic choices and speaker-note generation are
+unchanged.
+
 ### Optional demo slides
 
 On **Review keep / remove**, enable **Include Demo** for any kept TUB update. The app proposes
@@ -154,6 +177,77 @@ types and common Azure Portal friendly type names are supported. The app uses ag
 region, and subscription counts; it does not send resource names, IDs, resource groups, links,
 or subscription identifiers to the model. Use **Clear** to remove the imported inventory or
 select another CSV to replace it.
+
+All inventory methods use the same relevance and keep/remove rules. If the optional
+**Customer tenant ID** is provided, saved choices for that customer take precedence
+over the default HIGH/MEDIUM keep and LOW remove selections, whether inventory comes
+from an online tenant, this CSV, or Resource Graph. These are the Keep/Remove checkbox
+states saved when a run is submitted, including unchanged defaults, not just manual
+edits. CSV analysis does not sign in to Azure or query the tenant; the identifier
+associates remembered choices only.
+
+To remove them, enter that customer's **Customer tenant ID**, choose **Forget saved
+choices**, and confirm. Only that customer's saved selections for the current app
+user are removed. The current review returns to default recommendations without
+changing inventory sources or customer-context text. Decks, run history, and other
+customers' choices are not deleted. Starting another run saves the current choices again.
+
+### Lightweight inventory from Resource Graph Explorer
+
+On **Review keep / remove**, expand **Azure Inventory – Resource Type Only (Recommended)**
+within the existing customer-data inputs for an aggregate-only offline inventory workflow:
+
+**Azure Inventory → Resource Graph Explorer → Run Query → Download as CSV →
+Upload CSV → Validate → Add Inventory Context**
+
+1. Choose **Copy Resource Graph query** and **Open Resource Graph Explorer**.
+2. Select the Azure scope to represent and run this query:
+
+   ```kusto
+   Resources
+   | summarize Quantity = count() by ResourceType = type
+   | order by Quantity desc
+   | project ResourceType, Quantity
+   ```
+
+3. Use **Download as CSV** in Resource Graph Explorer.
+4. Choose that file under **Offline Azure Inventory CSV (Resource Graph)** in the
+   new panel, then select **Validate CSV**.
+5. Review the total resource count, unique resource types, top types, and full
+   count-by-type summary. Choose **Add Inventory Context** to attach it to the
+   analysis, demo proposals, and presenter-note generation as supplemental context.
+
+The UTF-8 CSV must be no larger than 10 MB and contain only these two columns:
+
+```csv
+ResourceType,Quantity
+microsoft.compute/virtualmachines,125
+microsoft.storage/storageaccounts,47
+microsoft.network/virtualnetworks,22
+microsoft.keyvault/vaults,15
+microsoft.containerservice/managedclusters,8
+```
+
+`Quantity` must be a positive integer. Blank rows are ignored, duplicate resource
+types are combined case-insensitively, and invalid files produce a row-specific
+validation message where applicable. Resource names, IDs, subscriptions, resource
+groups, locations, and tags are neither required nor collected by this workflow.
+The CSV is validated in memory and is not saved by the inventory endpoint.
+
+Validation alone does not attach context. **Add Inventory Context** refreshes
+relevance and default keep/remove selections using the same scoring and selection
+rules as **Offline Azure inventory CSV**, with the combined resource types:
+HIGH/MEDIUM are kept and LOW is not selected by default. You can adjust individual
+or bulk selections afterwards. Saved choices for the optional **Customer tenant ID**
+take precedence, as with online and original offline inventory. Customer-context text
+and existing inventory sources are preserved. Overlapping resource types use the larger reported count rather
+than being added together, avoiding double counting.
+**Remove inventory context** detaches this supplemental inventory and restores
+the prior relevance and selections from the remaining sources; remove it before
+selecting a replacement CSV. The original
+**Offline Azure inventory CSV** import remains unchanged and is still used for
+per-resource Azure Portal exports. With no Resource Graph context attached,
+existing inputs, outputs, and behavior are unchanged.
 
 ### Consumption trends from an MSXi ACR export
 

@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AcrSummary, AcrTrend, Decision, DemoPlan, Inventory, CustomerAuthStatus, api } from '../api';
 import { Source } from '../App';
+import { slideRetentionKind, withSlideRetention } from '../slideRetention';
+import {
+  ResourceGraphInventorySummary,
+  withResourceGraphContext,
+  withResourceGraphInventory,
+} from '../resourceGraphInventory';
+import { ResourceGraphInventoryPanel } from './ResourceGraphInventoryPanel';
 
 const ACR_STYLE: Record<AcrTrend['status'], { label: string; className: string }> = {
   increasing: { label: '↑', className: 'bg-green-100 text-green-800' },
@@ -500,12 +507,14 @@ export function ReviewPage({
   ) => void;
   onBack: () => void;
 }) {
-  const [decisions, setDecisions] = useState<Decision[]>([]);
+  const [baseDecisions, setBaseDecisions] = useState<Decision[]>([]);
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [inventoryWarning, setInventoryWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<CustomerAuthStatus | null>(null);
+  const [forgetting, setForgetting] = useState(false);
+  const [memoryMessage, setMemoryMessage] = useState<string | null>(null);
   const [byotOpen, setByotOpen] = useState(false);
   const [byotToken, setByotToken] = useState('');
   const [byotBusy, setByotBusy] = useState(false);
@@ -521,6 +530,23 @@ export function ReviewPage({
   const [demoWarnings, setDemoWarnings] = useState<Record<string, string>>({});
   const [demoExamplesUsed, setDemoExamplesUsed] = useState<Record<string, string[]>>({});
   const [demoErrors, setDemoErrors] = useState<Record<string, string>>({});
+  const [resourceGraphContext, setResourceGraphContext] = useState('');
+  const [resourceGraphInventory, setResourceGraphInventory] = useState<ResourceGraphInventorySummary | null>(null);
+  const [resourceGraphDecisions, setResourceGraphDecisions] = useState<Decision[] | null>(null);
+  const relevanceRequest = useRef(0);
+  const analysisContext = withResourceGraphContext(customerContext, resourceGraphContext);
+  const analysisInventory = withResourceGraphInventory(inventory, resourceGraphInventory);
+  const decisions = useMemo(
+    () => withSlideRetention(resourceGraphDecisions ?? baseDecisions),
+    [resourceGraphDecisions, baseDecisions],
+  );
+  const updateDecisions = (update: (current: Decision[]) => Decision[]) => {
+    if (resourceGraphDecisions !== null) {
+      setResourceGraphDecisions(current => current === null ? null : update(current));
+    } else {
+      setBaseDecisions(update);
+    }
+  };
 
   const refreshAuthStatus = async () => {
     if (!customerAuthEnabled && !customerByotEnabled) return;
@@ -545,13 +571,22 @@ export function ReviewPage({
     uploadedInventory: Inventory | null = null,
     acr: AcrSummary | null = acrSummary,
   ) => {
+    const request = ++relevanceRequest.current;
     setLoading(true); setErr(null);
     try {
       const tenant = customerTenant.trim();
       const r = await api.decisions(
-        source.deck, source.toc, uploadedInventory ? null : (tenant || null), uploadedInventory, acr,
+        source.deck, source.toc, tenant || null, uploadedInventory, acr,
       );
-      setDecisions(r.decisions);
+      const graphDecisions = resourceGraphInventory
+        ? (await api.decisions(
+            source.deck, source.toc, tenant || null,
+            withResourceGraphInventory(r.inventory, resourceGraphInventory), acr,
+          )).decisions
+        : null;
+      if (resourceGraphInventory && request !== relevanceRequest.current) return;
+      setBaseDecisions(r.decisions);
+      setResourceGraphDecisions(graphDecisions);
       setInventory(r.inventory);
       setInventoryWarning(r.inventory_warning);
       if (r.inventory) {
@@ -560,7 +595,70 @@ export function ReviewPage({
           .map(([k, v]) => `${k} (${v})`).join(', ');
         setCustomerContext(`Customer uses: ${top}. Subscriptions: ${r.inventory.subscription_count}.`);
       }
-    } catch (e) { setErr(String(e)); } finally { setLoading(false); }
+    } catch (e) { setErr(String(e)); } finally {
+      if (!resourceGraphInventory || request === relevanceRequest.current) setLoading(false);
+    }
+  };
+
+  const applyResourceGraphInventory = async (
+    context: string, summary: ResourceGraphInventorySummary | null,
+  ) => {
+    const request = ++relevanceRequest.current;
+    setLoading(true);
+    try {
+      const scored = summary
+        ? (await api.decisions(
+            source.deck, source.toc, customerTenant.trim() || null,
+            withResourceGraphInventory(inventory, summary), acrSummary,
+          )).decisions
+        : null;
+      if (request !== relevanceRequest.current) {
+        throw new Error('Customer data changed while updating relevance. Please try again.');
+      }
+      setResourceGraphDecisions(scored);
+      setResourceGraphInventory(summary);
+      setResourceGraphContext(context);
+    } finally {
+      if (request === relevanceRequest.current) setLoading(false);
+    }
+  };
+
+  const forgetCustomerChoices = async () => {
+    const tenant = customerTenant.trim();
+    if (!tenant) {
+      setErr('Enter a Customer tenant ID to forget its saved choices.');
+      return;
+    }
+    if (!window.confirm(
+      'Forget saved Keep/Remove choices for this customer and reset this review to default recommendations?\n\n' +
+      'Other customers are unaffected. Starting another run will save the current choices again.'
+    )) return;
+    const request = ++relevanceRequest.current;
+    setForgetting(true); setLoading(true); setErr(null); setMemoryMessage(null);
+    let memoryCleared = false;
+    try {
+      const result = await api.forgetCustomerChoices(tenant);
+      memoryCleared = true;
+      const baseline = await api.decisions(source.deck, source.toc, null, inventory, acrSummary);
+      const graphDecisions = resourceGraphInventory
+        ? (await api.decisions(source.deck, source.toc, null, analysisInventory, acrSummary)).decisions
+        : null;
+      if (request !== relevanceRequest.current) {
+        throw new Error('Customer data changed while resetting selections. Reload the review to recalculate.');
+      }
+      setBaseDecisions(baseline.decisions);
+      setResourceGraphDecisions(graphDecisions);
+      setMemoryMessage(result.cleared
+        ? 'Saved choices cleared. Default recommendations restored.'
+        : 'No saved choices were found. Default recommendations restored.');
+    } catch (e) {
+      setErr(memoryCleared
+        ? `Saved choices are cleared, but the review could not be refreshed: ${String(e)}`
+        : `Could not clear saved choices: ${String(e)}`);
+    } finally {
+      setForgetting(false);
+      if (request === relevanceRequest.current) setLoading(false);
+    }
   };
 
   const importOfflineInventory = async (file: File) => {
@@ -614,7 +712,7 @@ export function ReviewPage({
         toc: source.toc,
         update_title: decision.update_title,
         slide_indices: decision.slide_indices,
-        customer_context: customerContext,
+        customer_context: analysisContext,
         offline,
       });
       setDemoPlans(current => {
@@ -654,15 +752,17 @@ export function ReviewPage({
 
   const toggle = (i: number) => {
     const decision = decisions[i];
+    if (!decision || slideRetentionKind(decision.update_title) !== null) return;
     if (decision?.keep) {
       setDemoIncluded(decision, false);
     }
-    setDecisions(ds => ds.map((d, idx) => idx === i ? { ...d, keep: !d.keep } : d));
+    updateDecisions(ds => ds.map((d, idx) => idx === i ? { ...d, keep: !d.keep } : d));
   };
 
-  const allKept = decisions.every(d => d.keep);
+  const editableDecisions = decisions.filter(d => slideRetentionKind(d.update_title) === null);
+  const allKept = editableDecisions.every(d => d.keep);
   const setAll = (v: boolean) => {
-    setDecisions(ds => ds.map(d => ({ ...d, keep: v })));
+    updateDecisions(ds => ds.map(d => ({ ...d, keep: v })));
     if (!v) setDemoSelected({});
   };
 
@@ -689,7 +789,7 @@ export function ReviewPage({
 
   const setCategoryKeep = (category: string, v: boolean) => {
     if (!category) return;
-    setDecisions(ds => ds.map(d => sectionOf(d) === category ? { ...d, keep: v } : d));
+    updateDecisions(ds => ds.map(d => sectionOf(d) === category ? { ...d, keep: v } : d));
     if (!v) {
       setDemoSelected(current => {
         const next = { ...current };
@@ -745,9 +845,11 @@ export function ReviewPage({
       <div className="bg-white border rounded p-4 grid grid-cols-2 gap-4">
         <label className="block">
           <span className="text-sm font-medium">Customer tenant ID (optional)</span>
-          <input value={customerTenant} onChange={e => setCustomerTenant(e.target.value)}
+          <input value={customerTenant} onChange={e => {
+            setCustomerTenant(e.target.value); setMemoryMessage(null);
+          }}
             placeholder={(inventoryEnabled || customerAuthEnabled || customerByotEnabled) ? 'GUID or contoso.onmicrosoft.com' : 'Disabled on hosted deployment'}
-            disabled={!inventoryEnabled && !customerAuthEnabled && !customerByotEnabled}
+            disabled={forgetting || (!inventoryEnabled && !customerAuthEnabled && !customerByotEnabled)}
             className="mt-1 w-full border rounded px-2 py-1 disabled:bg-slate-100 disabled:text-slate-500" />
           <p className="mt-1 text-xs text-slate-500">
             {(inventoryEnabled || customerAuthEnabled) ? (<>
@@ -825,10 +927,22 @@ export function ReviewPage({
               )}
             </div>
           )}
-          <button onClick={() => { setOfflineInventoryName(null); void load(null); }} disabled={!inventoryEnabled && !((customerAuthEnabled || customerByotEnabled) && authStatus?.signed_in)}
+          <button onClick={() => { setOfflineInventoryName(null); void load(null); }} disabled={forgetting || (!inventoryEnabled && !((customerAuthEnabled || customerByotEnabled) && authStatus?.signed_in))}
             className="mt-2 text-sm text-azure-700 underline disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed">
             Reload with this tenant
           </button>
+          <div className="mt-2 space-y-1 text-xs">
+            <button type="button" onClick={() => void forgetCustomerChoices()}
+              disabled={!customerTenant.trim() || forgetting || loading || offlineInventoryBusy || acrBusy}
+              className="text-azure-700 underline disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed">
+              {forgetting ? 'Forgetting saved choices...' : 'Forget saved choices'}
+            </button>
+            <p className="text-slate-500">
+              Clears only this tenant&apos;s saved selections; no Azure sign-in is needed.
+              A new run saves choices again.
+            </p>
+            {memoryMessage && <div role="status" className="text-green-700">{memoryMessage}</div>}
+          </div>
           <div className="mt-4 pt-3 border-t">
             <div className="text-sm font-medium">Offline Azure inventory CSV</div>
             <p className="mt-1 text-xs text-slate-500">
@@ -888,6 +1002,10 @@ export function ReviewPage({
           <textarea value={customerContext} onChange={e => setCustomerContext(e.target.value)}
             rows={3} className="mt-1 w-full border rounded px-2 py-1 font-mono text-xs" />
         </label>
+        <ResourceGraphInventoryPanel
+          onContextChange={applyResourceGraphInventory}
+          disabled={loading || offlineInventoryBusy || acrBusy}
+        />
       </div>
 
       {inventory && (
@@ -927,7 +1045,8 @@ export function ReviewPage({
                 </button>
               )}
             </div>
-            <button onClick={() => setAll(!allKept)} className="text-sm underline whitespace-nowrap">
+            <button onClick={() => setAll(!allKept)} disabled={editableDecisions.length === 0}
+              className="text-sm underline whitespace-nowrap">
               {allKept ? 'Deselect all' : 'Select all'}
             </button>
           </div>
@@ -1015,7 +1134,14 @@ export function ReviewPage({
               {sortedView.map(({ d, i }) => (
                 <tr key={d.update_title + ':' + i} className="border-t">
                   <td className="p-2 text-center">
-                    <input type="checkbox" checked={d.keep} onChange={() => toggle(i)} />
+                    <input type="checkbox" checked={d.keep} onChange={() => toggle(i)}
+                      disabled={slideRetentionKind(d.update_title) !== null}
+                      title={slideRetentionKind(d.update_title) === 'mandatory'
+                        ? 'Mandatory slide: always selected.'
+                        : slideRetentionKind(d.update_title) === 'section'
+                          ? 'Automatically selected when a topic in this section is selected.'
+                          : undefined}
+                    />
                   </td>
                   <td className="p-2">{d.update_title}</td>
                   <td className="p-2 text-center">
@@ -1107,8 +1233,8 @@ export function ReviewPage({
                   .filter((plan): plan is DemoPlan => !!plan);
                 onRun(
                   decisions,
-                  customerContext,
-                  inventory?.resource_types || {},
+                  analysisContext,
+                  analysisInventory?.resource_types || {},
                   selectedPlans,
                   acrSummary?.period || '',
                 );
@@ -1125,8 +1251,8 @@ export function ReviewPage({
 
       <AssistantPanel
         decisions={decisions}
-        inventory={inventory}
-        customerContext={customerContext}
+        inventory={analysisInventory}
+        customerContext={analysisContext}
       />
     </div>
   );

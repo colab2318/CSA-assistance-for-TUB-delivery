@@ -29,6 +29,14 @@ _LIST_MARKER_RE = re.compile(
 )
 _URL_RE = re.compile(r"https://[^\s<>\"]+")
 
+_SECTION_TITLES = frozenset({
+    "azure retirements", "ai + machine learning", "analytics", "compute",
+    "containers", "databases", "developer tools", "devops", "identity",
+    "integration", "iot", "management and governance", "networking",
+    "security", "storage", "web", "q&a",
+})
+_MANDATORY_TITLES = frozenset({"technical update briefing - azure", "thank you!"})
+
 
 def _strip_list_marker(text: str) -> str:
     return _LIST_MARKER_RE.sub("", text).strip()
@@ -233,6 +241,54 @@ def set_slide_visibility(prs: PresentationT, slide_index: int, *, show: bool) ->
             del elem.attrib["show"]
     else:
         elem.set("show", "0")
+
+
+def apply_slide_visibility(
+    prs: PresentationT,
+    slides: list[SlideRecord],
+    *,
+    hide_indices: set[int] | None,
+) -> int:
+    """Apply final topic choices with section-header and mandatory-slide protection.
+
+    Section topics end at the next header, native section boundary, or mandatory
+    slide. Without explicit hide choices, ordinary slides retain their visibility.
+    """
+    removed = hide_indices or set()
+    native_sections = read_slide_sections(prs)
+    required_visibility: dict[int, bool] = {}
+    section_title: int | None = None
+    section_name: str | None = None
+    for slide in slides:
+        title = " ".join(slide.title.split()).casefold()
+        if not title:
+            title = " ".join(slide.body.split()).casefold()
+        native_section = native_sections.get(slide.index)
+        if title in _MANDATORY_TITLES:
+            required_visibility[slide.index] = True
+            section_title = None
+        elif title in _SECTION_TITLES:
+            required_visibility[slide.index] = False
+            section_title = slide.index
+            section_name = native_section
+        elif section_title is not None:
+            if (
+                section_name is not None and native_section is not None
+                and native_section != section_name
+            ):
+                section_title = None
+            elif slide.index not in removed:
+                required_visibility[section_title] = True
+
+    hidden = 0
+    for slide in slides:
+        if hide_indices is None and slide.index not in required_visibility:
+            continue
+        show = required_visibility.get(slide.index, slide.index not in removed)
+        set_slide_visibility(prs, slide.index, show=show)
+        if not show:
+            hidden += 1
+    return hidden
 
 
 def _demo_layout(prs: PresentationT) -> SlideLayout:

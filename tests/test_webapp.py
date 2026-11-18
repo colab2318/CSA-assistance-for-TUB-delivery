@@ -107,6 +107,66 @@ def test_upload_then_decisions_then_offline_run(
     assert any(item["id"] == job_id for item in h)
 
 
+@pytest.mark.parametrize(("keep_topic", "include_headers"), [
+    (True, True), (True, False), (False, True),
+])
+def test_run_enforces_structural_retention_after_user_selections(
+    client: TestClient, keep_topic: bool, include_headers: bool,
+) -> None:
+    titles = [
+        "Technical Update Briefing - Azure", "Compute", "Removed compute topic",
+        "Selected compute topic", "Security", "Removed security topic", "Thank You!",
+    ]
+    original = Presentation()
+    for title in titles:
+        original.slides.add_slide(original.slide_layouts[5]).shapes.title.text = title
+    data = io.BytesIO()
+    original.save(data)
+    uploaded = client.post(
+        "/api/sources/upload",
+        files={"deck": ("sections.pptx", data.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    deck = uploaded.json()["deck"]
+    response = client.post("/api/decisions", json={"deck": deck})
+    assert response.status_code == 200, response.text
+    decisions = response.json()["decisions"]
+    for decision in decisions:
+        decision["keep"] = keep_topic and decision["update_title"] in (
+            "Selected compute topic", "Security",
+        )
+    if not include_headers:
+        decisions = [
+            decision for decision in decisions
+            if decision["update_title"] in (
+                "Removed compute topic", "Selected compute topic", "Removed security topic",
+            )
+        ]
+    submitted = client.post(
+        "/api/runs", json={"deck": deck, "decisions": decisions, "offline": True},
+    )
+    assert submitted.status_code == 200, submitted.text
+    job_id = submitted.json()["job_id"]
+    for _ in range(50):
+        status = client.get(f"/api/runs/{job_id}").json()
+        if status.get("status") in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert status["status"] == "done", status
+    downloaded = client.get(f"/api/runs/{job_id}/download")
+    assert downloaded.status_code == 200
+    generated = Presentation(io.BytesIO(downloaded.content))
+    assert [slide.shapes.title.text for slide in generated.slides] == titles
+    assert [
+        slide.shapes.title.text
+        for slide in generated.slides if slide.element.get("show") != "0"
+    ] == (
+        [titles[0], titles[1], titles[3], titles[6]]
+        if keep_topic else [titles[0], titles[6]]
+    )
+
+
 def test_offline_demo_proposal_requires_current_official_docs(
     client: TestClient, deck_bytes: bytes
 ) -> None:
@@ -226,6 +286,237 @@ def test_offline_inventory_upload_drives_decision_relevance(client: TestClient) 
     assert response.status_code == 200, response.text
     assert response.json()["decisions"][0]["relevance"] == "HIGH"
     assert response.json()["inventory"] == inventory
+
+
+@pytest.mark.parametrize("online_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("upload_path", "csv_content"),
+    [
+        ("/api/inventory/upload", b"Type\nmicrosoft.containerservice/managedclusters\n"),
+        ("/api/inventory/resource-graph/upload",
+         b"ResourceType,Quantity\nmicrosoft.containerservice/managedclusters,1\n"),
+    ],
+)
+def test_inventory_sources_share_customer_choices_without_offline_azure_access(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    online_enabled: bool, upload_path: str, csv_content: bytes,
+) -> None:
+    from app.decisions import Decision, memory_path, save_decisions
+    from app.inventory import CustomerInventory
+
+    tenant = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setenv("TUB_INVENTORY_ENABLED", "1" if online_enabled else "0")
+    monkeypatch.setattr(
+        "app.inventory.fetch_inventory",
+        lambda **kwargs: pytest.fail("Offline inventory must not access Azure"),
+    )
+    path = memory_path(tenant)
+    assert path is not None
+    save_decisions(path, [
+        Decision("AKS Automatic", False, "HIGH", (), (1,)),
+        Decision("Unrelated release announcement", True, "LOW", (), (3,)),
+    ])
+
+    presentation = Presentation()
+    for title in ("AKS Automatic", "Storage lifecycle management", "Unrelated release announcement"):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+        slide.shapes.title.text = title
+    deck = io.BytesIO()
+    presentation.save(deck)
+    uploaded_deck = client.post(
+        "/api/sources/upload",
+        files={"deck": ("choices.pptx", deck.getvalue(), "application/octet-stream")},
+    ).json()
+    uploaded_inventory = client.post(
+        upload_path, files={"file": ("inventory.csv", csv_content, "text/csv")},
+    )
+    assert uploaded_inventory.status_code == 200, uploaded_inventory.text
+    inventory = uploaded_inventory.json()
+    if "resource_count" in inventory:
+        inventory = {
+            "tenant_id_hash": "offline-resource-graph",
+            "subscription_count": 0,
+            "regions": {},
+            "resource_types": inventory["resource_types"],
+        }
+
+    response = client.post(
+        "/api/decisions",
+        json={**uploaded_deck, "customer_tenant": tenant, "inventory": inventory},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["inventory_warning"] is None
+    assert [(d["relevance"], d["keep"], d["carried_over"]) for d in data["decisions"]] == [
+        ("HIGH", False, True), ("MEDIUM", True, False), ("LOW", True, True),
+    ]
+
+    for customer_tenant in (None, "22222222-2222-2222-2222-222222222222"):
+        without_memory = client.post(
+            "/api/decisions",
+            json={**uploaded_deck, "customer_tenant": customer_tenant, "inventory": inventory},
+        )
+        assert without_memory.status_code == 200, without_memory.text
+        assert [(d["relevance"], d["keep"], d["carried_over"]) for d in without_memory.json()["decisions"]] == [
+            ("HIGH", True, False), ("MEDIUM", True, False), ("LOW", False, False),
+        ]
+
+    if online_enabled:
+        monkeypatch.setattr(
+            "app.inventory.fetch_inventory",
+            lambda **kwargs: CustomerInventory(
+                tenant_id_hash="online-audit", resource_types=inventory["resource_types"],
+            ),
+        )
+    online = client.post("/api/decisions", json={**uploaded_deck, "customer_tenant": tenant})
+    assert online.status_code == 200, online.text
+    if online_enabled:
+        assert online.json()["decisions"] == data["decisions"]
+    else:
+        assert "disabled" in online.json()["inventory_warning"]
+        assert online.json()["inventory"] is None
+
+
+@pytest.mark.parametrize("owner", ["local", "entra:first-user"])
+def test_forget_customer_choices_is_scoped_and_repeatable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, owner: str,
+) -> None:
+    from app.decisions import Decision, load_last_decisions, memory_path, save_decisions
+    from webapp.paths import owner_key
+    import webapp.main as wm
+
+    monkeypatch.setitem(wm.app.dependency_overrides, wm.current_owner, lambda: owner)
+    tenant = "11111111-1111-1111-1111-111111111111"
+    target = memory_path(tenant, owner_key(owner))
+    other_customer = memory_path("22222222-2222-2222-2222-222222222222", owner_key(owner))
+    other_user = memory_path(tenant, owner_key("entra:other-user"))
+    for path in (target, other_customer, other_user):
+        assert path is not None
+        save_decisions(path, [Decision("Saved update", True, "LOW", (), (1,))])
+
+    response = client.request(
+        "DELETE", "/api/customer/decisions", json={"customer_tenant": tenant},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"cleared": True}
+    assert load_last_decisions(target) == {}
+    assert load_last_decisions(other_customer) == {"Saved update": True}
+    assert load_last_decisions(other_user) == {"Saved update": True}
+
+    repeated = client.request(
+        "DELETE", "/api/customer/decisions", json={"customer_tenant": tenant},
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json() == {"cleared": False}
+
+
+def test_forget_customer_choices_requires_a_customer(client: TestClient) -> None:
+    response = client.request(
+        "DELETE", "/api/customer/decisions", json={"customer_tenant": ""},
+    )
+    assert response.status_code == 400
+    assert "tenant" in response.json()["detail"].lower()
+
+
+def test_forget_customer_choices_surfaces_storage_errors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def deny_removal(path: Path | None) -> bool:
+        raise PermissionError("synthetic storage failure")
+
+    monkeypatch.setattr("webapp.main.clear_last_decisions", deny_removal)
+    response = client.request(
+        "DELETE", "/api/customer/decisions",
+        json={"customer_tenant": "11111111-1111-1111-1111-111111111111"},
+    )
+    assert response.status_code == 500
+    assert "saved choices" in response.json()["detail"].lower()
+
+
+def test_resource_graph_inventory_upload_is_supplemental_and_not_stored(
+    client: TestClient, deck_bytes: bytes, env_localappdata: Path
+) -> None:
+    uploaded_deck = client.post(
+        "/api/sources/upload",
+        files={"deck": ("test.pptx", deck_bytes, "application/octet-stream")},
+    ).json()
+    before_decisions = client.post("/api/decisions", json=uploaded_deck).json()
+    before_files = set(env_localappdata.rglob("*"))
+
+    response = client.post(
+        "/api/inventory/resource-graph/upload",
+        files={
+            "file": (
+                "inventory.csv",
+                b"ResourceType,Quantity\nmicrosoft.compute/virtualmachines,125\n"
+                b"microsoft.storage/storageaccounts,47\n",
+                "text/csv",
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "resource_count": 172,
+        "resource_type_count": 2,
+        "resource_types": {
+            "microsoft.compute/virtualmachines": 125,
+            "microsoft.storage/storageaccounts": 47,
+        },
+    }
+    assert set(env_localappdata.rglob("*")) == before_files
+    assert client.post("/api/decisions", json=uploaded_deck).json() == before_decisions
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "message"),
+    [
+        ("inventory.csv", b"ResourceType\nmicrosoft.compute/virtualmachines\n", "Quantity"),
+        ("inventory.csv", b"ResourceType,Quantity\nmicrosoft.compute/virtualmachines,0\n",
+         "positive integer"),
+        ("inventory.txt", b"ResourceType,Quantity\nmicrosoft.compute/virtualmachines,1\n",
+         ".csv"),
+    ],
+)
+def test_resource_graph_inventory_upload_reports_validation_errors(
+    client: TestClient, filename: str, content: bytes, message: str
+) -> None:
+    response = client.post(
+        "/api/inventory/resource-graph/upload",
+        files={"file": (filename, content, "text/csv")},
+    )
+
+    assert response.status_code == 400
+    assert message in response.json()["detail"]
+
+
+def test_resource_graph_inventory_upload_limits_file_size(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("webapp.resource_graph_inventory.MAX_CSV_BYTES", 10)
+
+    response = client.post(
+        "/api/inventory/resource-graph/upload",
+        files={"file": ("inventory.csv", b"ResourceType,Quantity\n", "text/csv")},
+    )
+
+    assert response.status_code == 413
+    assert "10 MB" in response.json()["detail"]
+
+
+def test_resource_graph_inventory_upload_uses_existing_request_guard(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TUB_REQUIRE_SIGN_IN", "1")
+    files = {"file": ("inventory.csv", b"ResourceType,Quantity\nexample/type,2\n", "text/csv")}
+    url = "/api/inventory/resource-graph/upload"
+
+    assert client.post(url, files=files).status_code == 401
+    signed_in = {"x-ms-client-principal-id": "inventory-test-user"}
+    assert client.post(url, files=files, headers=signed_in).status_code == 200
+    assert client.post(
+        url, files=files, headers={**signed_in, "origin": "https://untrusted.example"}
+    ).status_code == 403
 
 
 def test_decisions_rejects_path_outside_workdir(client: TestClient) -> None:

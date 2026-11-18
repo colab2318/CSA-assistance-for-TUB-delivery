@@ -15,6 +15,7 @@ from app.pptx_io import (
     SETUP_SCRIPT_BEGIN,
     add_demo_slides,
     append_script,
+    apply_slide_visibility,
     load_deck,
     read_slide_sections,
     read_slides,
@@ -123,6 +124,39 @@ def test_idempotent_no_duplicate_blocks(tiny_deck: Path, tmp_path: Path) -> None
 
     notes = read_slides(load_deck(out))[0].existing_notes
     assert notes.count(SCRIPT_BEGIN) == 1
+
+
+def test_header_topics_stop_at_native_boundaries_and_mandatory_closing() -> None:
+    prs = Presentation()
+    for title in (" Compute\n", "Removed topic", "Other topic", "Q&A", "Thank You!", ""):
+        prs.slides.add_slide(prs.slide_layouts[5]).shapes.title.text = title
+    ids = [str(slide.slide_id) for slide in prs.slides]
+    xml = f"""
+    <p:presentation
+        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+        xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">
+      <p:extLst><p:ext><p14:sectionLst>
+        <p14:section name="Compute"><p14:sldIdLst>
+          <p14:sldId id="{ids[0]}" /><p14:sldId id="{ids[1]}" />
+        </p14:sldIdLst></p14:section>
+        <p14:section name="Other"><p14:sldIdLst>
+          <p14:sldId id="{ids[2]}" />
+        </p14:sldIdLst></p14:section>
+        <p14:section name="End"><p14:sldIdLst>
+          <p14:sldId id="{ids[3]}" /><p14:sldId id="{ids[4]}" />
+          <p14:sldId id="{ids[5]}" />
+        </p14:sldIdLst></p14:section>
+      </p14:sectionLst></p:ext></p:extLst>
+    </p:presentation>
+    """.encode()
+    presentation = SimpleNamespace(part=SimpleNamespace(blob=xml), slides=prs.slides)
+
+    apply_slide_visibility(presentation, read_slides(prs), hide_indices={1, 2, 4, 5})
+
+    assert [
+        index for index, slide in enumerate(prs.slides, start=1)
+        if slide.element.get("show") != "0"
+    ] == [3, 5, 6]
 
 
 def test_add_demo_pair_hides_setup_and_redacts_customer_slide(
