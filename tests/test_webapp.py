@@ -762,6 +762,123 @@ def test_online_demo_proposal_learns_from_selected_examples(
     assert "transcript of a recorded demo video" in examples[0]
 
 
+def _upload(client: TestClient, deck_bytes: bytes) -> str:
+    return client.post(
+        "/api/sources/upload",
+        files={"deck": ("demo.pptx", deck_bytes,
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+    ).json()["deck"]
+
+
+def _fake_analyzer(calls: list[str], status: str = "recommended"):
+    from app.demo_recommend import DemoRecommendation
+
+    def analyze(title: str, **kwargs: object) -> DemoRecommendation:
+        calls.append(title)
+        return DemoRecommendation(
+            update_title=title,
+            demo_recommendation_status=status,  # type: ignore[arg-type]
+            demo_confidence="High",
+            last_validated="2026-11-18",
+        )
+
+    return analyze
+
+
+def test_demo_recommendations_are_cached_and_refreshable(
+    client: TestClient, deck_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webapp.main as wm
+
+    calls: list[str] = []
+    monkeypatch.setattr(wm, "fetch_azure_updates", lambda: [])
+    monkeypatch.setattr("app.demo_recommend.analyze_update", _fake_analyzer(calls))
+    deck = _upload(client, deck_bytes)
+    body = {"deck": deck, "updates": [{"update_title": "Update One", "slide_indices": [1]}]}
+
+    first = client.post("/api/demos/recommendations", json=body)
+    second = client.post("/api/demos/recommendations", json=body)
+    refreshed = client.post("/api/demos/recommendations", json={**body, "refresh": True})
+
+    assert first.status_code == 200, first.text
+    item = first.json()["items"][0]
+    assert item["recommendation"]["demo_recommendation_status"] == "recommended"
+    assert item["cached"] is False
+    assert second.json()["items"][0]["cached"] is True
+    assert refreshed.json()["items"][0]["cached"] is False
+    assert len(calls) == 2
+
+
+def test_demo_recommendations_report_changes_found_on_revalidation(
+    client: TestClient, deck_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webapp.main as wm
+
+    monkeypatch.setattr(wm, "fetch_azure_updates", lambda: [])
+    deck = _upload(client, deck_bytes)
+    body = {"deck": deck, "updates": [{"update_title": "Update One", "slide_indices": [1]}]}
+    monkeypatch.setattr("app.demo_recommend.analyze_update", _fake_analyzer([], "recommended"))
+    client.post("/api/demos/recommendations", json=body)
+
+    monkeypatch.setattr("app.demo_recommend.analyze_update", _fake_analyzer([], "not_recommended"))
+    item = client.post(
+        "/api/demos/recommendations", json={**body, "refresh": True}
+    ).json()["items"][0]
+
+    assert item["changed"] is True
+    assert item["previous_status"] == "recommended"
+    assert "Recommendation updated" in item["notice"]
+
+
+def test_demo_recommendations_offline_serves_cache_only(
+    client: TestClient, deck_bytes: bytes
+) -> None:
+    deck = _upload(client, deck_bytes)
+
+    offline = client.post(
+        "/api/demos/recommendations",
+        json={"deck": deck, "offline": True,
+              "updates": [{"update_title": "Update One", "slide_indices": [1]}]},
+    ).json()["items"][0]["recommendation"]
+
+    assert offline["analysis_state"] == "unavailable"
+    assert offline["demo_recommendation_status"] == "not_recommended"
+
+
+def test_demo_recommendation_failure_for_one_update_does_not_fail_the_batch(
+    client: TestClient, deck_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webapp.main as wm
+
+    def flaky(title: str, **kwargs: object):
+        if title == "Update One":
+            raise RuntimeError("boom")
+        return _fake_analyzer([])(title)
+
+    monkeypatch.setattr(wm, "fetch_azure_updates", lambda: [])
+    monkeypatch.setattr("app.demo_recommend.analyze_update", flaky)
+    deck = _upload(client, deck_bytes)
+
+    response = client.post(
+        "/api/demos/recommendations",
+        json={"deck": deck, "updates": [{"update_title": "Update One"},
+                                        {"update_title": "Update Two"}]},
+    )
+
+    assert response.status_code == 200, response.text
+    first, second = response.json()["items"]
+    assert first["recommendation"]["analysis_state"] == "unavailable"
+    assert second["recommendation"]["demo_recommendation_status"] == "recommended"
+
+
+def test_demo_recommendations_reject_paths_outside_workdir(client: TestClient) -> None:
+    response = client.post(
+        "/api/demos/recommendations",
+        json={"deck": "C:/Windows/win.ini", "updates": [{"update_title": "x"}]},
+    )
+    assert response.status_code == 400
+
+
 def _acr_csv_for_last_six_months() -> bytes:
     from datetime import date
 

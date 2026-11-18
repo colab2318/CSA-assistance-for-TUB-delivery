@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AcrSummary, AcrTrend, Decision, DemoPlan, Inventory, CustomerAuthStatus, api } from '../api';
+import { AcrSummary, AcrTrend, Decision, DemoPlan, DemoRecommendationItem, Inventory, CustomerAuthStatus, api } from '../api';
 import { Source } from '../App';
 import { slideRetentionKind, withSlideRetention } from '../slideRetention';
+import { chunk, needsRecommendation } from '../demoRecommendation';
+import { DemoRecommendationResults } from './DemoRecommendationPanel';
 import {
   ResourceGraphInventorySummary,
   withResourceGraphContext,
@@ -530,6 +532,13 @@ export function ReviewPage({
   const [demoWarnings, setDemoWarnings] = useState<Record<string, string>>({});
   const [demoExamplesUsed, setDemoExamplesUsed] = useState<Record<string, string[]>>({});
   const [demoErrors, setDemoErrors] = useState<Record<string, string>>({});
+  // Demo Recommendation is opt-in: nothing is researched until the CSA selects it.
+  const [assistMode, setAssistMode] = useState<'standard' | 'recommendation'>('standard');
+  const [recItems, setRecItems] = useState<DemoRecommendationItem[]>([]);
+  const [recTotal, setRecTotal] = useState(0);
+  const [recRunning, setRecRunning] = useState(false);
+  const [recError, setRecError] = useState<string | null>(null);
+  const recRun = useRef(0);
   const [resourceGraphContext, setResourceGraphContext] = useState('');
   const [resourceGraphInventory, setResourceGraphInventory] = useState<ResourceGraphInventorySummary | null>(null);
   const [resourceGraphDecisions, setResourceGraphDecisions] = useState<Decision[] | null>(null);
@@ -748,6 +757,54 @@ export function ReviewPage({
     const key = demoKey(decision);
     setDemoSelected(current => ({ ...current, [key]: selected }));
     if (selected && !demoPlans[key]) void proposeDemo(decision);
+  };
+
+  // Research every update in the deck/TOC (not only the kept ones), a few at a time.
+  const runRecommendation = async (refresh = false) => {
+    const run = ++recRun.current;
+    const targets = decisions.filter(needsRecommendation);
+    setRecItems([]); setRecError(null); setRecTotal(targets.length); setRecRunning(true);
+    try {
+      for (const batch of chunk(targets, 4)) {
+        const response = await api.demoRecommendations({
+          deck: source.deck,
+          toc: source.toc,
+          offline,
+          refresh,
+          updates: batch.map(d => ({ update_title: d.update_title, slide_indices: d.slide_indices })),
+        });
+        if (run !== recRun.current) return;
+        setRecItems(current => [...current, ...response.items]);
+      }
+    } catch (e) {
+      if (run === recRun.current) setRecError(String(e));
+    } finally {
+      if (run === recRun.current) setRecRunning(false);
+    }
+  };
+
+  const chooseAssistMode = (mode: 'standard' | 'recommendation') => {
+    setAssistMode(mode);
+    if (mode === 'recommendation') {
+      void runRecommendation();
+    } else {
+      recRun.current += 1; // abandon any research still running
+      setRecRunning(false);
+    }
+  };
+
+  useEffect(() => () => { recRun.current += 1; }, []);
+
+  // Hand the update to the existing Demo workflow exactly as if its Include Demo box were ticked.
+  const tryDemoFromRecommendation = (updateTitle: string) => {
+    const decision = decisions.find(d => d.update_title === updateTitle);
+    if (!decision) return;
+    if (!decision.keep) {
+      updateDecisions(ds => ds.map(d => d === decision || (
+        d.update_title === decision.update_title && d.slide_indices.join() === decision.slide_indices.join()
+      ) ? { ...d, keep: true } : d));
+    }
+    setDemoIncluded(decision, true);
   };
 
   const toggle = (i: number) => {
@@ -1098,6 +1155,55 @@ export function ReviewPage({
                 </button>
               )}
             </div>
+          )}
+
+          <fieldset className="border rounded bg-white p-3 text-sm space-y-2">
+            <legend className="px-1 font-medium">Demo assistance</legend>
+            <label className="flex items-start gap-2">
+              <input
+                type="radio" name="demo-assist" value="standard"
+                checked={assistMode === 'standard'}
+                onChange={() => chooseAssistMode('standard')}
+              />
+              <span>Standard review <span className="text-xs text-slate-500">(default)</span></span>
+            </label>
+            <label className="flex items-start gap-2">
+              <input
+                type="radio" name="demo-assist" value="recommendation"
+                checked={assistMode === 'recommendation'}
+                disabled={offline}
+                onChange={() => chooseAssistMode('recommendation')}
+              />
+              <span>
+                Demo Recommendation
+                <span className="block text-xs text-slate-500">
+                  {offline
+                    ? 'Requires online mode (Azure OpenAI configured), like the Demo option.'
+                    : 'Researches Microsoft documentation, blogs, and samples for every update in ' +
+                      'the deck/TOC to suggest the best demo candidates. Runs only when selected and ' +
+                      'may take several minutes.'}
+                </span>
+              </span>
+            </label>
+          </fieldset>
+          {assistMode === 'recommendation' && (
+            <>
+              {recError && (
+                <div className="bg-red-100 text-red-800 p-3 rounded text-sm">
+                  Demo Recommendation could not complete: {recError}{' '}
+                  <button onClick={() => void runRecommendation()} className="underline">Retry</button>
+                </div>
+              )}
+              <DemoRecommendationResults
+                items={recItems}
+                total={recTotal}
+                running={recRunning}
+                onRerun={() => void runRecommendation(true)}
+                onTryDemo={tryDemoFromRecommendation}
+                requestedTitles={new Set(
+                  decisions.filter(d => demoSelected[demoKey(d)]).map(d => d.update_title))}
+              />
+            </>
           )}
 
           <table className="w-full bg-white border rounded text-sm">

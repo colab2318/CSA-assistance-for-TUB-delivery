@@ -88,7 +88,7 @@ def test_run_slide_filter_skips_unselected(tiny_deck: Path, tmp_path: Path) -> N
     "Azure Retirements", "AI + machine learning", "Analytics", "Compute",
     "Containers", "Databases", "Developer Tools", "DevOps", "Identity",
     "Integration", "IoT", "Management and Governance", "Networking",
-    "Security", "Storage", "Web", "Q&A",
+    "Security", "Storage", "Web",
 ])
 def test_run_retains_section_for_final_topics_and_always_retains_mandatory_slides(
     tmp_path: Path, section_title: str,

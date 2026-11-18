@@ -82,7 +82,8 @@ and mandatory slides do not count as topics.
 This applies to **Azure Retirements**, **AI + machine learning**, **Analytics**,
 **Compute**, **Containers**, **Databases**, **Developer Tools**, **DevOps**,
 **Identity**, **Integration**, **IoT**, **Management and Governance**, **Networking**,
-**Security**, **Storage**, **Web**, and **Q&A**.
+**Security**, **Storage**, and **Web**. **Q&A** is an ordinary slide: it can be kept or
+removed independently.
 
 **Technical Update Briefing - Azure** and **Thank You!** are checked by default in
 the review and cannot be unchecked, including through bulk category or Select all
@@ -161,6 +162,44 @@ evidence: product facts, commands, and URLs must still come from the update's so
 current official documentation, and customer-facing text that copies more than eight
 consecutive words from an example is rejected and regenerated. The demo editor shows which
 examples were used.
+
+#### Demo Recommendation (optional research mode)
+
+Above the update table, **Demo assistance** offers two radio buttons: **Standard review**
+(default, unchanged) and **Demo Recommendation**. Nothing is researched when a deck or TOC is
+uploaded, while updates are processed, or by default. Only when the CSA selects **Demo
+Recommendation** does the tool research *every* update in the deck/TOC (not just the kept ones),
+four at a time, with a progress indicator. It can take several minutes; results appear as they
+are ready.
+
+Results are concise:
+
+- **Best demo candidates** (ranked by confidence, then simpler setup, fewer gaps, more sources):
+  *Recommended for Demo*, the update title, why it is a good candidate, confidence
+  (High/Medium/Low), the Microsoft resources with links, a suggested scenario, and
+  **Try This Demo**.
+- **Not Recommended for Demo Yet (n)**: a collapsed list with a short reason per update.
+
+**Try This Demo** hands the update to the existing **Include Demo** workflow exactly as if its
+checkbox had been ticked (the update is also marked *Keep* if it was not already, because Demo
+is only available for kept updates). The existing Demo capability is otherwise unchanged.
+
+How it works (`app/demo_recommend.py`, `POST /api/demos/recommendations`):
+
+- Sources are limited to Microsoft-controlled hosts (Learn, Architecture Center, Tech
+  Community, product blogs, Azure Updates) and repositories in Microsoft GitHub organizations.
+  Redirects off those hosts are never followed, and third-party pages are ignored.
+- *Recommended* needs deployment steps plus a closely matching quickstart, tutorial, lab, or
+  sample; High confidence also needs prerequisites and validation guidance. Outdated, retired, or
+  loosely matching material is not enough, and no steps are ever invented. A resource counts only
+  if it directly describes the update (no similarly named features); duplicate URLs (locale,
+  fragment, query, trailing slash) are merged.
+- The analysis is deterministic: retrieved pages are treated as untrusted data, scanned only for
+  signals, sanitized (markup, GUIDs, secrets, instruction-like text removed), and never sent to a
+  model or executed.
+- Results are cached for 24 hours in `demo_recommendations.json` in the app data folder (public
+  documentation only, no customer data). **Re-run research** forces a fresh analysis. The option
+  is disabled in Offline mode, like Demo.
 
 ### Offline customer inventory CSV
 
@@ -422,6 +461,7 @@ app/
   inventory.py      # Resource Graph (read-only)
   topics.py         # topic ↔ service map
   decisions.py      # keep/remove review + per-customer memory
+  demo_recommend.py # evidence-based demo recommendations (Microsoft sources only)
   logging_utils.py  # safe_log()
   errors.py         # typed exception hierarchy
 assets/style/       # local TUB decks (gitignored)

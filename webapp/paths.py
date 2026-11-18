@@ -95,3 +95,8 @@ def demo_examples_dir() -> Path:
 
 def demo_examples_cache() -> Path:
     return base_dir() / "demo_examples.json"
+
+
+def demo_recommendations_cache() -> Path:
+    """Public-documentation-only cache of demo recommendations (no customer data)."""
+    return base_dir() / "demo_recommendations.json"

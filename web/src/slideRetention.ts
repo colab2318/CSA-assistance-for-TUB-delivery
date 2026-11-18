@@ -4,7 +4,7 @@ const sectionTitles = new Set([
   'azure retirements', 'ai + machine learning', 'analytics', 'compute',
   'containers', 'databases', 'developer tools', 'devops', 'identity',
   'integration', 'iot', 'management and governance', 'networking',
-  'security', 'storage', 'web', 'q&a',
+  'security', 'storage', 'web',
 ]);
 const mandatoryTitles = new Set(['technical update briefing - azure', 'thank you!']);
 

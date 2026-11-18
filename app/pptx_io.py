@@ -33,7 +33,7 @@ _SECTION_TITLES = frozenset({
     "azure retirements", "ai + machine learning", "analytics", "compute",
     "containers", "databases", "developer tools", "devops", "identity",
     "integration", "iot", "management and governance", "networking",
-    "security", "storage", "web", "q&a",
+    "security", "storage", "web",
 })
 _MANDATORY_TITLES = frozenset({"technical update briefing - azure", "thank you!"})
 

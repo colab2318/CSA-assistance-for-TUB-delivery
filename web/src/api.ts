@@ -54,6 +54,51 @@ export interface DemoContent {
   fallback_approach: string;
   setup: DemoSetup;
 }
+export type DemoRecommendationStatus =
+  'recommended' | 'possible_with_work' | 'not_recommended';
+export interface SupportingResource {
+  url: string;
+  title: string;
+  source_type: string;
+  last_updated: string | null;
+  relevance: number;
+  validated: boolean;
+  signals: string[];
+  flags: string[];
+}
+export interface DemoRecommendation {
+  update_title: string;
+  demo_recommendation_status: DemoRecommendationStatus;
+  demo_recommendation_reason: string;
+  demo_confidence: 'High' | 'Medium' | 'Low';
+  demo_scenario: string | null;
+  customer_value: string | null;
+  expected_outcome: string | null;
+  prerequisites: string[];
+  required_services: string[];
+  required_permissions: string[];
+  deployment_methods: string[];
+  setup_effort: string | null;
+  demo_duration: string | null;
+  demo_complexity: 'Low' | 'Medium' | 'High' | null;
+  supporting_resources: SupportingResource[];
+  limitations: string[];
+  cost_considerations: string[];
+  cleanup_requirements: string[];
+  missing_information: string[];
+  last_validated: string;
+  analysis_state: 'complete' | 'unavailable';
+  tool_generated_fields: string[];
+}
+export interface DemoRecommendationItem {
+  update_title: string;
+  slide_indices: number[];
+  recommendation: DemoRecommendation;
+  cached: boolean;
+  changed: boolean;
+  previous_status: DemoRecommendationStatus | null;
+  notice: string | null;
+}
 export interface DemoPlan {
   update_title: string;
   source_slide_index: number;
@@ -191,6 +236,14 @@ export const api = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).then(j<DemoProposalResponse>),
+  demoRecommendations: (body: {
+    deck: string; toc: string | null; offline: boolean; refresh?: boolean;
+    updates: { update_title: string; slide_indices: number[] }[];
+  }) =>
+    fetch('/api/demos/recommendations', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(j<{ items: DemoRecommendationItem[] }>),
   runs: (body: { deck: string; decisions: Decision[]; customer_tenant: string | null;
                  customer_context: string; customer_resource_counts?: Record<string, number>;
                  offline: boolean; output_name?: string; demos?: DemoPlan[];

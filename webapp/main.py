@@ -41,6 +41,11 @@ from app.demo_examples import (
     load_demo_examples,
     select_demo_examples,
 )
+from app.demo_recommend import (
+    DemoRecommendation,
+    RecommendationStore,
+    get_recommendation,
+)
 from app.errors import (
     ACRError,
     AuthError,
@@ -67,6 +72,10 @@ from .models import (
     DemoExamplesStatus,
     DemoProposalRequest,
     DemoProposalResponse,
+    DemoRecommendationItem,
+    DemoRecommendationsRequest,
+    DemoRecommendationsResponse,
+    DemoRecommendationUpdate,
     FetchRequest,
     HistoryItem,
     InventoryDTO,
@@ -84,6 +93,7 @@ from .paths import (
     LOCAL_OWNER,
     demo_examples_cache,
     demo_examples_dir,
+    demo_recommendations_cache,
     owner_key,
     style_cache,
     style_dir,
@@ -1011,6 +1021,95 @@ def forget_customer_choices(
 
 
 # ---------- run ----------
+
+def _toc_source_urls(toc_path: Path, update_title: str) -> list[str]:
+    def norm(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+
+    try:
+        return [
+            url
+            for entry in load_toc_xlsx(toc_path)
+            if norm(entry.update_title) == norm(update_title)
+            for url in entry.source_urls
+        ]
+    except TOCError as exc:
+        log.warning("demo recommendation TOC sources unavailable: %s", exc)
+        return []
+
+
+@app.post("/api/demos/recommendations", response_model=DemoRecommendationsResponse)
+def demo_recommendations(
+    req: DemoRecommendationsRequest, owner: str = Depends(current_owner)
+) -> DemoRecommendationsResponse:
+    """Assess each requested update against authoritative Microsoft resources.
+
+    Only called when the CSA explicitly selects Demo Recommendation; nothing runs automatically.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.pptx_io import load_deck, read_slides
+
+    deck = _safe_local_path(req.deck, owner)
+    toc_path = _safe_local_path(req.toc, owner) if req.toc else None
+    slides = {slide.index: slide for slide in read_slides(load_deck(deck))}
+    store = RecommendationStore(demo_recommendations_cache())
+
+    azure_index: UpdatesIndex | None = None
+    if not req.offline:
+        try:
+            azure_index = UpdatesIndex.build(fetch_azure_updates())
+        except Exception as exc:  # official status/description only improve grounding
+            log.warning("demo recommendation grounding unavailable: %s", type(exc).__name__)
+
+    def assess(update: DemoRecommendationUpdate) -> DemoRecommendationItem:
+        selected = [slides[i] for i in update.slide_indices if i in slides]
+        official = azure_index.lookup(update.update_title) if azure_index else None
+        context = {
+            "slide_text": "\n".join(
+                [*(s.title for s in selected if s.title), *(s.body for s in selected if s.body)]
+            )[:4000],
+            "official_description": official.description if official else "",
+            "official_status": official.status if official else "",
+            "source_urls": [
+                *(url for s in selected for url in s.source_urls),
+                *(_toc_source_urls(toc_path, update.update_title) if toc_path else []),
+            ],
+        }
+        try:
+            result = get_recommendation(
+                update.update_title,
+                store=store,
+                refresh=req.refresh,
+                offline=req.offline,
+                **context,
+            )
+        except Exception as exc:  # one failed update must not fail the whole batch
+            log.warning("demo recommendation failed: %s", type(exc).__name__)
+            fallback = DemoRecommendation(
+                update_title=update.update_title,
+                demo_recommendation_reason="This update could not be assessed. Try refreshing.",
+                missing_information=["The recommendation analysis failed unexpectedly."],
+                analysis_state="unavailable",
+            )
+            return DemoRecommendationItem(
+                update_title=update.update_title,
+                slide_indices=update.slide_indices,
+                recommendation=fallback,
+            )
+        return DemoRecommendationItem(
+            update_title=update.update_title,
+            slide_indices=update.slide_indices,
+            recommendation=result.recommendation,
+            cached=result.cached,
+            changed=result.changed,
+            previous_status=result.previous_status,
+            notice=result.notice,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        items = list(pool.map(assess, req.updates))
+    return DemoRecommendationsResponse(items=items)
 
 @app.post("/api/demos/propose", response_model=DemoProposalResponse)
 def propose_demo(

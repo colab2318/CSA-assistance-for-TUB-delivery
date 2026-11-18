@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from app.demo import DemoPlan
+from app.demo_recommend import DemoRecommendation
 
 
 class SourceListItem(BaseModel):
@@ -124,6 +125,33 @@ class DemoProposalResponse(BaseModel):
     degraded: bool
     warning: str | None = None
     examples_used: list[str] = Field(default_factory=list)
+
+
+class DemoRecommendationUpdate(BaseModel):
+    update_title: str
+    slide_indices: list[int] = Field(default_factory=list)
+
+
+class DemoRecommendationsRequest(BaseModel):
+    deck: str
+    toc: str | None = None
+    updates: list[DemoRecommendationUpdate] = Field(min_length=1, max_length=25)
+    refresh: bool = False
+    offline: bool = False
+
+
+class DemoRecommendationItem(BaseModel):
+    update_title: str
+    slide_indices: list[int] = Field(default_factory=list)
+    recommendation: DemoRecommendation
+    cached: bool = False
+    changed: bool = False
+    previous_status: str | None = None
+    notice: str | None = None
+
+
+class DemoRecommendationsResponse(BaseModel):
+    items: list[DemoRecommendationItem]
 
 
 class DemoExamplesStatus(BaseModel):

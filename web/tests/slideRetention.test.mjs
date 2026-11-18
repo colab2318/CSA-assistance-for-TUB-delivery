@@ -8,8 +8,9 @@ const server = await createServer({
   server: { middlewareMode: true, hmr: { server: createHttpServer() } },
 });
 let withSlideRetention;
+let slideRetentionKind;
 try {
-  ({ withSlideRetention } = await server.ssrLoadModule('/src/slideRetention.ts'));
+  ({ withSlideRetention, slideRetentionKind } = await server.ssrLoadModule('/src/slideRetention.ts'));
 } finally {
   await server.close();
 }
@@ -29,7 +30,7 @@ for (const section of [
   'Azure Retirements', 'AI + machine learning', 'Analytics', 'Compute',
   'Containers', 'Databases', 'Developer Tools', 'DevOps', 'Identity',
   'Integration', 'IoT', 'Management and Governance', 'Networking',
-  'Security', 'Storage', 'Web', 'Q&A',
+  'Security', 'Storage', 'Web',
 ]) {
   test(`${section} follows its final topics without changing their choices or relevance`, () => {
     const input = [
@@ -67,9 +68,17 @@ test('bulk actions retain mandatory selections and do not self-select an empty s
   ];
 
   const all = withSlideRetention(input.map(d => ({ ...d, keep: true })));
-  assert.deepEqual(all.map(d => d.keep), [true, true, true, false, true]);
+  assert.deepEqual(all.map(d => d.keep), [true, true, true, true, true]);
   const none = withSlideRetention(all.map(d => ({ ...d, keep: false })));
   assert.deepEqual(none.map(d => d.keep), [true, false, false, false, true]);
+});
+
+test('Q&A is an ordinary slide that can be kept or removed independently', () => {
+  const qa = decision('Q&A', 4, false, 'End');
+  assert.equal(slideRetentionKind('Q&A'), null);
+  assert.equal(withSlideRetention([qa])[0], qa);
+  const keptQa = decision('Q&A', 4, true, 'End');
+  assert.equal(withSlideRetention([keptQa])[0], keptQa);
 });
 
 test('remembered LOW keeps and HIGH removals are unchanged for ordinary topics', () => {
@@ -132,7 +141,7 @@ test('unrelated native sections and a closing/footer cannot keep an empty sectio
     decision('Copyright', 6, true, 'End'),
   ]);
 
-  assert.deepEqual(result.map(d => d.keep), [false, false, true, false, true, true]);
+  assert.deepEqual(result.map(d => d.keep), [false, false, true, true, true, true]);
 });
 
 test('repeated section titles are resolved independently and are not duplicated', () => {
