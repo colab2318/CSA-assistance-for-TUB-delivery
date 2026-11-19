@@ -46,6 +46,9 @@ QUICKSTART_BODY = (
     "<h2>Create the sync</h2><ol>"
     "<li>Open the Azure portal.</li><li>Create a storage account in a supported region.</li>"
     "<li>Select Contoso Widget Sync.</li><li>Configure the sync policy.</li>"
+    "<li>Select the source container.</li><li>Select the destination container.</li>"
+    "<li>Set the sync interval to five minutes.</li><li>Enable the sync policy.</li>"
+    "<li>Upload a sample widget file.</li><li>Wait for the first sync to finish.</li>"
     "<li>Run az widgetsync create --name demo --resource-group demo-rg.</li></ol>"
     "<h2>Verify the result</h2><p>Verify that the widget count matches in both accounts.</p>"
     "<h2>Clean up resources</h2><p>Delete the resource group when finished.</p>"
@@ -63,6 +66,7 @@ class FakeWeb:
         self.redirects: dict[str, str] = {}
         self.requested: list[str] = []
         self.down = False
+        self.throttled: dict[str, int] = {}  # url -> how many requests get a 503 first
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url).split("?")[0] if "/api/search" in str(request.url) else str(
@@ -71,6 +75,9 @@ class FakeWeb:
         self.requested.append(url)
         if self.down:
             raise httpx.ConnectError("offline", request=request)
+        if self.throttled.get(url, 0) > 0:
+            self.throttled[url] -= 1
+            return httpx.Response(503)
         if request.url.path == "/api/search":
             return httpx.Response(200, json={"results": self.search})
         if url in self.redirects:
@@ -85,6 +92,11 @@ class FakeWeb:
 
 def _result(url: str, title: str) -> dict[str, str]:
     return {"url": url, "title": title, "description": ""}
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dr, "FETCH_RETRY_DELAY", 0)
 
 
 @pytest.fixture
@@ -159,6 +171,114 @@ def test_documentation_with_partial_steps_is_possible_with_additional_work(
     assert rec.supporting_resources and rec.demo_scenario
 
 
+def test_long_procedure_on_a_plain_documentation_page_counts_as_hands_on(web: FakeWeb) -> None:
+    page = LEARN + "widget-sync-configuration"
+    web.pages[page] = _page("Contoso Widget Sync in Azure Storage configuration", QUICKSTART_BODY)
+    web.search = [_result(page, "Contoso Widget Sync configuration")]
+
+    rec = _analyze(web)
+
+    assert rec.supporting_resources[0].source_type == "documentation"
+    assert rec.demo_recommendation_status == "recommended"
+
+
+def test_steps_from_two_matching_pages_are_combined(web: FakeWeb) -> None:
+    def half(steps: str) -> str:
+        return (
+            "<p>Contoso Widget Sync in Azure Storage.</p><h2>Prerequisites</h2>"
+            "<ul><li>An Azure subscription.</li></ul><ol>" + steps + "</ol>"
+            "<p>Verify that the widget count matches.</p>"
+            "<p>Available in these regions: East US.</p>"
+        )
+
+    first = LEARN + "widget-sync-create"
+    second = LEARN + "widget-sync-configure"
+    web.pages[first] = _page(
+        "Create Contoso Widget Sync in Azure Storage",
+        half("".join(f"<li>Create resource {n}.</li>" for n in range(6))),
+    )
+    web.pages[second] = _page(
+        "Configure Contoso Widget Sync in Azure Storage",
+        half("".join(f"<li>Configure option {n}.</li>" for n in range(6))),
+    )
+    web.search = [_result(first, "Create Contoso Widget Sync"), _result(second, "Configure")]
+
+    rec = _analyze(web)
+
+    assert rec.demo_recommendation_status == "recommended"
+
+
+def test_third_party_purchase_requirement_is_never_recommended(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-widget-sync"
+    purchase = (
+        "<p>Purchase the provider offer from the third-party store.</p>"
+        "<p>Select Place order to finish purchasing the offer.</p>"
+    )
+    web.pages[quickstart] = _page(
+        "Quickstart: Contoso Widget Sync in Azure Storage", purchase + QUICKSTART_BODY
+    )
+    web.search = [_result(quickstart, "Quickstart: Contoso Widget Sync")]
+
+    rec = _analyze(web)
+
+    assert rec.demo_recommendation_status == "possible_with_work"
+    assert any("third-party or non-Azure" in m for m in rec.missing_information)
+
+
+def test_non_azure_platform_topics_are_never_recommended(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-amazon-widget-sync"
+    web.pages[quickstart] = _page(
+        "Quickstart: Amazon Widget Sync in Azure Storage", QUICKSTART_BODY
+    )
+    web.search = [_result(quickstart, "Quickstart: Amazon Widget Sync")]
+
+    rec = _analyze(web, "Generally available: Amazon Widget Sync in Azure Storage")
+
+    assert rec.demo_recommendation_status == "possible_with_work"
+    assert any("non-Azure" in m for m in rec.missing_information)
+
+
+def test_short_procedure_is_not_enough_for_the_demo_generator(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-widget-sync"
+    short = (
+        "<h2>Prerequisites</h2><ul><li>An Azure subscription.</li></ul><ol>"
+        "<li>Open the Azure portal.</li><li>Create a storage account.</li>"
+        "<li>Select Contoso Widget Sync.</li><li>Configure the sync policy.</li>"
+        "<li>Enable the sync policy.</li></ol><p>Verify that the widget count matches.</p>"
+    )
+    web.pages[quickstart] = _page("Quickstart: Contoso Widget Sync in Azure Storage", short)
+    web.search = [_result(quickstart, "Quickstart: Contoso Widget Sync")]
+
+    rec = _analyze(web)
+
+    assert rec.demo_recommendation_status == "possible_with_work"
+    assert any("Step-by-step" in m for m in rec.missing_information)
+
+
+def test_docs_repositories_are_not_treated_as_samples(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-widget-sync"
+    docs_source = "https://github.com/MicrosoftDocs/azure-docs/blob/main/widget-sync.md"
+    web.pages[quickstart] = _page(
+        "Quickstart: Contoso Widget Sync in Azure Storage",
+        QUICKSTART_BODY,
+        links=f'<a href="{docs_source}">Contoso Widget Sync source</a>',
+    )
+    web.search = [_result(quickstart, "Quickstart: Contoso Widget Sync")]
+
+    rec = _analyze(web)
+
+    assert docs_source not in web.requested
+    assert all(r.source_type != "github" for r in rec.supporting_resources)
+
+
+def test_retirement_announcements_are_never_recommended(web: FakeWeb) -> None:
+    rec = _analyze(web, "Retirement: Contoso Widget Sync Classic in Azure Storage")
+
+    assert rec.demo_recommendation_status == "not_recommended"
+    assert "retirement" in rec.demo_recommendation_reason
+    assert web.requested == []
+
+
 def test_documentation_without_deployment_steps_is_not_recommended(web: FakeWeb) -> None:
     overview = LEARN + "overview"
     web.pages[overview] = _page(
@@ -219,6 +339,58 @@ def test_retired_feature_documentation_is_flagged_as_conflicting(web: FakeWeb) -
 
     assert rec.demo_recommendation_status == "possible_with_work"
     assert any("retired or deprecated" in m for m in rec.missing_information)
+
+
+def test_throttled_pages_are_retried_before_giving_up(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-widget-sync"
+    web.pages[quickstart] = _page(
+        "Quickstart: Contoso Widget Sync in Azure Storage", QUICKSTART_BODY
+    )
+    web.search = [_result(quickstart, "Quickstart: Contoso Widget Sync")]
+    web.throttled[quickstart] = 2  # two 503s, then the page loads
+
+    rec = _analyze(web)
+
+    assert rec.demo_recommendation_status == "recommended"
+    assert rec.incomplete is False
+    assert web.requested.count(quickstart) == 3
+
+
+def test_pages_that_keep_failing_mark_the_result_incomplete(web: FakeWeb) -> None:
+    quickstart = LEARN + "quickstart-widget-sync"
+    web.pages[quickstart] = _page(
+        "Quickstart: Contoso Widget Sync in Azure Storage", QUICKSTART_BODY
+    )
+    web.search = [_result(quickstart, "Quickstart: Contoso Widget Sync")]
+    web.throttled[quickstart] = 99
+
+    rec = _analyze(web)
+
+    assert rec.incomplete is True
+    assert rec.demo_recommendation_status == "not_recommended"
+    assert "may be incomplete" in rec.demo_recommendation_reason
+
+
+def test_a_dead_link_is_not_treated_as_incomplete(web: FakeWeb) -> None:
+    gone = LEARN + "quickstart-removed"
+    web.search = [_result(gone, "Quickstart: Contoso Widget Sync")]
+
+    rec = _analyze(web)
+
+    assert rec.incomplete is False
+    assert web.requested.count(gone) == 1
+
+
+def test_incomplete_results_are_shown_but_never_cached(tmp_path: Path) -> None:
+    store = RecommendationStore(tmp_path / "cache.json")
+
+    def analyzer(title: str, **_: object) -> DemoRecommendation:
+        return DemoRecommendation(update_title=title, incomplete=True, last_validated="2026-11-18")
+
+    result = get_recommendation(TITLE, store=store, analyzer=analyzer)
+
+    assert result.recommendation.incomplete is True
+    assert store.get(TITLE) is None
 
 
 def test_no_matching_microsoft_resources(web: FakeWeb) -> None:

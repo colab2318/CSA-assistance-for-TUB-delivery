@@ -62,21 +62,23 @@ MAX_ITEM_CHARS = 240
 HTTP_TIMEOUT = 12.0
 MIN_RELEVANCE = 0.5
 # A quickstart, lab, or sample must closely match the update to justify a recommendation.
-HANDS_ON_RELEVANCE = 0.8
-STEP_THRESHOLD = 4
+HANDS_ON_RELEVANCE = 0.75
+# The demo generator needs at least 10 concrete, click-level lab actions, so a recommendation
+# must be backed by a Microsoft Learn procedure at least that long.
+STEP_THRESHOLD = 10
 
 # GitHub organizations operated by Microsoft whose repositories count as official samples.
 _OFFICIAL_GITHUB_ORGS = frozenset(
-    {"azure", "azure-samples", "microsoft", "microsoftdocs", "microsoftlearning", "mslearn"}
+    {"azure", "azure-samples", "microsoft", "microsoftlearning", "mslearn"}
 )
 _EXTRA_STOP_WORDS = frozenset(
     {"new", "now", "support", "supports", "supported", "general", "generally", "availability"}
 )
 
 _GUIDANCE_TYPES = frozenset(
-    {"quickstart", "tutorial", "sample", "lab", "architecture", "documentation", "github"}
+    {"quickstart", "tutorial", "howto", "sample", "lab", "architecture", "documentation", "github"}
 )
-_HANDS_ON_TYPES = frozenset({"quickstart", "tutorial", "sample", "lab", "github"})
+_HANDS_ON_TYPES = frozenset({"quickstart", "tutorial", "howto", "sample", "lab", "github"})
 _ANNOUNCEMENT_TYPES = frozenset({"azure_update", "blog", "community_hub"})
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -148,6 +150,13 @@ _RETIRED_RE = re.compile(
     re.IGNORECASE,
 )
 _PREVIEW_RE = re.compile(r"\bpreview\b", re.IGNORECASE)
+# Needing a third-party purchase or provider is something Microsoft's docs cannot make reproducible
+# in a lab, so it is flagged rather than recommended.
+_EXTERNAL_RE = re.compile(
+    r"\b(?:third[- ]party|purchas\w+|place order)\b", re.IGNORECASE
+)
+_EXTERNAL_TITLE_RE = re.compile(r"\b(?:amazon|aws|google|gcp)\b", re.IGNORECASE)
+EXTERNAL_MIN_LINES = 2
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -191,6 +200,8 @@ class DemoRecommendation(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
     last_validated: str = ""
     analysis_state: Literal["complete", "unavailable"] = "complete"
+    # True when some Microsoft pages failed to load, so the verdict may be missing evidence.
+    incomplete: bool = False
     # Everything not listed here is quoted from retrieved Microsoft resources.
     tool_generated_fields: list[str] = Field(
         default_factory=lambda: [
@@ -271,6 +282,11 @@ def classify_source(url: str) -> str:
             return "tutorial"
         if "/samples/" in path or "sample" in path:
             return "sample"
+        if "/how-to" in path or re.search(
+            r"(?:^|-)(?:enable|create|configure|set-?up|manage|deploy|get-started|use)(?:-|$)",
+            path.rsplit("/", 1)[-1],
+        ):
+            return "howto"
         return "documentation"
     if host == "techcommunity.microsoft.com":
         return "community_hub"
@@ -392,12 +408,51 @@ def _parse_page(url: str, html: str) -> _Page:
     )
 
 
-def _fetch_page(http: httpx.Client, url: str) -> _Page | None:
-    try:
-        response = _get_checked(http, url, allowed=is_authoritative_url)
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
-        log.warning("demo recommendation fetch failed: %s", type(exc).__name__)
+_TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+FETCH_ATTEMPTS = 3
+FETCH_RETRY_DELAY = 1.0
+
+
+def _get_with_retry(
+    http: httpx.Client,
+    url: str,
+    *,
+    allowed: Callable[[str], bool],
+    failures: list[str] | None = None,
+    **kwargs: Any,
+) -> httpx.Response | None:
+    """GET with a couple of retries for throttling and transient errors.
+
+    Dead links (404 and the like) are not retried and are not a data-quality problem. A
+    transient failure that survives every retry is recorded in ``failures`` so the caller can
+    tell that the result was computed from incomplete evidence.
+    """
+    for attempt in range(FETCH_ATTEMPTS):
+        try:
+            response = _get_checked(http, url, allowed=allowed, **kwargs)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as exc:
+            transient = exc.response.status_code in _TRANSIENT_STATUS
+        except httpx.TransportError:
+            transient = True
+        except (httpx.HTTPError, ValueError):
+            transient = False
+        if not transient:
+            return None
+        if attempt + 1 < FETCH_ATTEMPTS:
+            time.sleep(FETCH_RETRY_DELAY * (attempt + 1))
+    log.warning("demo recommendation fetch failed after %d attempts", FETCH_ATTEMPTS)
+    if failures is not None:
+        failures.append(url)
+    return None
+
+
+def _fetch_page(
+    http: httpx.Client, url: str, failures: list[str] | None = None
+) -> _Page | None:
+    response = _get_with_retry(http, url, allowed=is_authoritative_url, failures=failures)
+    if response is None:
         return None
     final = str(response.url)
     if not is_authoritative_url(final):
@@ -405,21 +460,24 @@ def _fetch_page(http: httpx.Client, url: str) -> _Page | None:
     return _parse_page(final, response.text)
 
 
-def _search_learn(http: httpx.Client, queries: list[str]) -> tuple[list[dict[str, Any]], bool]:
+def _search_learn(
+    http: httpx.Client, queries: list[str], failures: list[str] | None = None
+) -> tuple[list[dict[str, Any]], bool]:
     results: list[dict[str, Any]] = []
     reached = False
     for query in queries:
+        response = _get_with_retry(
+            http,
+            SEARCH_URL,
+            allowed=_is_learn_url,
+            failures=failures,
+            params={"search": query, "locale": "en-us", "$top": MAX_SEARCH_RESULTS},
+        )
+        if response is None:
+            continue
         try:
-            response = _get_checked(
-                http,
-                SEARCH_URL,
-                allowed=_is_learn_url,
-                params={"search": query, "locale": "en-us", "$top": MAX_SEARCH_RESULTS},
-            )
-            response.raise_for_status()
             payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            log.warning("demo recommendation search failed: %s", type(exc).__name__)
+        except ValueError:
             continue
         reached = True
         found = payload.get("results", []) if isinstance(payload, dict) else []
@@ -482,6 +540,7 @@ class _Signals:
     services: list[str] = field(default_factory=list)
     retired: bool = False
     preview: bool = False
+    external: list[str] = field(default_factory=list)
 
     def labels(self) -> list[str]:
         mapping = (
@@ -514,6 +573,7 @@ def detect_signals(text: str) -> _Signals:
     head = text[:3000]
     signals.retired = bool(_RETIRED_RE.search(head))
     signals.preview = bool(_PREVIEW_RE.search(head))
+    signals.external = _safe_items(line for line in body if _EXTERNAL_RE.search(line))
     return signals
 
 
@@ -574,11 +634,12 @@ def _build_candidates(
     slide_text: str,
     source_urls: Iterable[str],
     today: date,
-) -> tuple[list[_Candidate], bool]:
+) -> tuple[list[_Candidate], bool, bool]:
+    failures: list[str] = []
     _, capability, _ = _topic_parts(update_title)
     queries = _build_queries(update_title, capability, slide_text)
     chosen = [queries[i] for i in (0, 1, 3) if i < len(queries)][:MAX_QUERIES]
-    results, reached = _search_learn(http, chosen)
+    results, reached = _search_learn(http, chosen, failures)
     ranked = sorted(
         {str(r.get("url") or ""): r for r in results if r.get("url")}.values(),
         key=lambda r: -_result_score(update_title, r, source_context=slide_text),
@@ -595,7 +656,7 @@ def _build_candidates(
         key = canonical_url(url)
         if key in candidates:
             continue
-        page = _fetch_page(http, url)
+        page = _fetch_page(http, url, failures)
         fetched += 1
         if page is None:
             continue
@@ -632,7 +693,7 @@ def _build_candidates(
         key = canonical_url(link_url)
         if key in candidates:
             continue
-        page = _fetch_page(http, link_url)
+        page = _fetch_page(http, link_url, failures)
         fetched += 1
         if page is None:
             continue
@@ -646,7 +707,7 @@ def _build_candidates(
             ["retired"] if signals.retired else [],
         )
     ordered = sorted(candidates.values(), key=lambda c: (-c.relevance, c.page.url))
-    return ordered, reached
+    return ordered, reached, bool(failures)
 
 
 def _resource(candidate: _Candidate) -> SupportingResource:
@@ -664,6 +725,11 @@ def _resource(candidate: _Candidate) -> SupportingResource:
     )
 
 
+_RETIREMENT_RE = re.compile(
+    r"\b(retire\w*|deprecat\w+|end of (?:life|support)|sunset\w*)\b", re.IGNORECASE
+)
+
+
 def analyze_update(
     update_title: str,
     *,
@@ -677,11 +743,26 @@ def analyze_update(
     """Assess whether Microsoft guidance is sufficient to demonstrate ``update_title``."""
     today = today or date.today()
     base = DemoRecommendation(update_title=update_title, last_validated=today.isoformat())
+    if _RETIREMENT_RE.search(update_title):
+        return base.model_copy(
+            update={
+                "demo_recommendation_reason": (
+                    "This is a retirement or end-of-support announcement; there is no new "
+                    "capability to demonstrate."
+                ),
+                "tool_generated_fields": [
+                    "demo_recommendation_status",
+                    "demo_recommendation_reason",
+                ],
+            }
+        )
 
     owns_client = client is None
     http = client or httpx.Client(timeout=HTTP_TIMEOUT, headers={"User-Agent": "TUBAssistant/1.0"})
     try:
-        candidates, reached = _build_candidates(http, update_title, slide_text, source_urls, today)
+        candidates, reached, incomplete = _build_candidates(
+            http, update_title, slide_text, source_urls, today
+        )
     finally:
         if owns_client:
             http.close()
@@ -696,7 +777,21 @@ def analyze_update(
                 "analysis_state": "unavailable",
             }
         )
-    return _classify(base, candidates, official_description, official_status)
+    result = _classify(base, candidates, official_description, official_status)
+    if incomplete:
+        note = (
+            "Some Microsoft pages could not be loaded, so this result may be incomplete; "
+            "re-run the research to retry."
+        )
+        result = result.model_copy(
+            update={
+                "incomplete": True,
+                "demo_recommendation_reason": f"{result.demo_recommendation_reason} {note}"
+                if result.demo_recommendation_status != "recommended"
+                else result.demo_recommendation_reason,
+            }
+        )
+    return result
 
 
 def _classify(
@@ -707,11 +802,27 @@ def _classify(
 ) -> DemoRecommendation:
     resources = [_resource(c) for c in candidates]
     guidance = [c for c in candidates if c.source_type in _GUIDANCE_TYPES]
-    steps = max((c.signals.steps for c in guidance), default=0)
+    # The demo generator builds the lab from every matched Learn page together, so combine the
+    # two longest procedures rather than demanding one page that does it all.
+    learn_steps = sorted(
+        (
+            c.signals.steps
+            for c in guidance
+            if _is_learn_url(c.page.url) and c.relevance >= HANDS_ON_RELEVANCE
+        ),
+        reverse=True,
+    )
+    steps = sum(learn_steps[:2])
+    # A closely matching Learn page with a real procedure is hands-on guidance even when its
+    # title is not literally a quickstart or tutorial.
     hands_on = [
         c
         for c in guidance
-        if c.source_type in _HANDS_ON_TYPES and c.relevance >= HANDS_ON_RELEVANCE
+        if c.relevance >= HANDS_ON_RELEVANCE
+        and (
+            c.source_type in _HANDS_ON_TYPES
+            or (_is_learn_url(c.page.url) and c.signals.steps >= STEP_THRESHOLD)
+        )
     ]
     methods = {m for c in guidance for m in c.signals.methods}
     has_steps = steps >= STEP_THRESHOLD
@@ -749,6 +860,16 @@ def _classify(
         missing.append("Supported regions, SKUs, or licenses.")
     if not (hands_on or has_iac):
         missing.append("An official quickstart, tutorial, lab, or sample.")
+    external = bool(_EXTERNAL_TITLE_RE.search(base.update_title)) or any(
+        len(c.signals.external) >= EXTERNAL_MIN_LINES
+        for c in guidance
+        if c.relevance >= HANDS_ON_RELEVANCE
+    )
+    if external:
+        missing.append(
+            "Depends on a third-party or non-Azure service that Microsoft's documentation "
+            "does not explain how to set up in a lab."
+        )
     if conflict:
         missing.append("Some matched documentation describes a retired or deprecated feature.")
     if outdated:
@@ -756,7 +877,7 @@ def _classify(
 
     core_gaps = [ok for ok in (has_prereqs, bool(validation)) if not ok]
     actionable = bool(hands_on) or has_iac or steps >= 2
-    trustworthy = not conflict and not outdated
+    trustworthy = not conflict and not outdated and not external
     status: RecommendationStatus
     confidence: Confidence
     if has_steps and hands_on and not core_gaps and trustworthy:
@@ -848,13 +969,17 @@ def _normalize_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.casefold()).strip()
 
 
+# Shared by every store instance: each request builds its own store, but they write one file.
+_STORE_LOCK = threading.RLock()
+
+
 class RecommendationStore:
     """Small JSON cache of recommendations keyed by normalized update title."""
 
     def __init__(self, path: Path, ttl: float = CACHE_TTL) -> None:
         self.path = path
         self.ttl = ttl
-        self._lock = threading.Lock()
+        self._lock = _STORE_LOCK
 
     def _read(self) -> dict[str, dict[str, Any]]:
         try:
@@ -888,7 +1013,7 @@ class RecommendationStore:
                 oldest = sorted(items, key=lambda k: float(items[k].get("fetched_at", 0)))
                 for key in oldest[: len(items) - CACHE_MAX_ITEMS]:
                     del items[key]
-            tmp = self.path.with_suffix(".tmp")
+            tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
             try:
                 tmp.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, self.path)
@@ -941,6 +1066,11 @@ def get_recommendation(
                     f"validated on {previous.last_validated}."
                 ),
             )
+        return RecommendationResult(rec)
+
+    # A result computed while pages were failing to load may be missing evidence, so it is shown
+    # but never cached: the next run gets a fresh chance to see the full picture.
+    if rec.incomplete:
         return RecommendationResult(rec)
 
     store.put(update_title, rec)

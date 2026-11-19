@@ -450,3 +450,74 @@ def test_generate_demo_still_rejects_vague_lowercase_selection() -> None:
 
     with pytest.raises(GenerationError, match="exhausted"):
         generate_demo(DemoClient([payload]), **_generation_args())  # type: ignore[arg-type]
+
+
+def test_generate_demo_counts_under_navigate_and_from_as_build_actions() -> None:
+    payload = _buildable_payload()
+    payload["setup"]["environment_steps"][3:6] = [
+        "Under Monitoring, select Advanced platform metrics.",
+        "Navigate to Resource groups > <demo-rg> in the Azure portal.",
+        "From the Overview page, select Virtual machines under Services.",
+    ]
+
+    content = generate_demo(DemoClient([payload]), **_generation_args())  # type: ignore[arg-type]
+
+    assert content.setup.environment_steps[3].startswith("Under Monitoring")
+    assert content.setup.environment_steps[4].startswith("Navigate to")
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "Select the authorized lab subscription in the creation form.",
+        "Go to Entra ID > Authentication methods > Policies.",
+        "Enter myVNet in Name and select (US) East US in Region.",
+        "Under Monitoring, select Advanced platform metrics.",
+        "Create the disposable resource group <resource-group> for this scale set.",
+        "Save the agent.",
+        "In the Hosted Agent creation flow, pick the Foundry project created earlier.",
+        "Copy the URI field value from the lab account's Keys page into the temporary store.",
+        "On Create key vault, set Region to <approved-vault-region>, resolved during preparation.",
+        "In the Amazon Redshift service details, populate the server property with "
+        "<redshift-hostname>.",
+        "Ask the agent to load <sample-file-name> into the empty lakehouse.",
+        "Use the Environments drop-down to select <environment-name>.",
+        "Expand Operations.",
+        "In the terminal, run claude plugin install fabric-skills@fabric-collection.",
+        "On Review + submit, select Create after completing the gate in required_access.",
+    ],
+)
+def test_generate_demo_accepts_concise_self_contained_portal_steps(step: str) -> None:
+    payload = _buildable_payload()
+    payload["setup"]["environment_steps"][3] = step
+
+    content = generate_demo(DemoClient([payload]), **_generation_args())  # type: ignore[arg-type]
+
+    assert content.setup.environment_steps[3] == step
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "Configure the approved outbound connectivity for myVM using the complete procedure "
+        "established in required_access.",
+        "Create a dedicated lab environment through the administrator-approved procedure, "
+        "using <environment-name>.",
+        "Create <storage-account-name> in <resource-group-name>; the supplied sources do not "
+        "provide the account-creation controls.",
+        "Create the lab environment resources.",
+        "Create the Windows lab host using the approved host-provisioning procedure; use "
+        "<lab-host-name>.",
+        "Create AmazonRedshiftLinkedService using the creation control established during "
+        "preparation.",
+        "In the terminal, run the supplied command.",
+        "Use the documented command to create the resources.",
+        "Use the portal.",
+    ],
+)
+def test_generate_demo_rejects_steps_that_defer_or_omit_their_detail(step: str) -> None:
+    payload = _buildable_payload()
+    payload["setup"]["environment_steps"][3] = step
+
+    with pytest.raises(GenerationError, match="exhausted"):
+        generate_demo(DemoClient([payload]), **_generation_args())  # type: ignore[arg-type]

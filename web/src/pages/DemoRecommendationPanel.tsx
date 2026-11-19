@@ -4,7 +4,7 @@ import {
 } from '../demoRecommendation';
 
 const SOURCE_LABELS: Record<string, string> = {
-  quickstart: 'Quickstart', tutorial: 'Tutorial', sample: 'Sample', lab: 'Lab',
+  quickstart: 'Quickstart', tutorial: 'Tutorial', howto: 'How-to', sample: 'Sample', lab: 'Lab',
   architecture: 'Architecture', documentation: 'Documentation', github: 'GitHub',
   azure_update: 'Azure Update', blog: 'Blog', community_hub: 'Community Hub', other: 'Microsoft',
 };

@@ -189,11 +189,17 @@ How it works (`app/demo_recommend.py`, `POST /api/demos/recommendations`):
 - Sources are limited to Microsoft-controlled hosts (Learn, Architecture Center, Tech
   Community, product blogs, Azure Updates) and repositories in Microsoft GitHub organizations.
   Redirects off those hosts are never followed, and third-party pages are ignored.
-- *Recommended* needs deployment steps plus a closely matching quickstart, tutorial, lab, or
-  sample; High confidence also needs prerequisites and validation guidance. Outdated, retired, or
-  loosely matching material is not enough, and no steps are ever invented. A resource counts only
-  if it directly describes the update (no similarly named features); duplicate URLs (locale,
-  fragment, query, trailing slash) are merged.
+- *Recommended* needs a Microsoft Learn procedure of at least 10 steps (the same bar the demo
+  generator applies to the lab it builds; steps from the two longest closely matching Learn
+  pages are combined) plus a closely matching quickstart, tutorial, how-to, lab, sample, or
+  long documentation procedure. High confidence also needs prerequisites and validation
+  guidance. Outdated, retired, or loosely matching material is not enough, and retirement
+  announcements are never recommended. GitHub documentation-source repositories do not count
+  as samples. Updates that depend on a third-party purchase or provider, or on a non-Azure
+  platform such as Amazon/AWS/Google, are capped at *Demo Possible with Additional Work*,
+  because Microsoft's docs cannot make that lab reproducible. No steps are ever invented. A
+  resource counts only if it directly describes the update (no similarly named features);
+  duplicate URLs (locale, fragment, query, trailing slash) are merged.
 - The analysis is deterministic: retrieved pages are treated as untrusted data, scanned only for
   signals, sanitized (markup, GUIDs, secrets, instruction-like text removed), and never sent to a
   model or executed.

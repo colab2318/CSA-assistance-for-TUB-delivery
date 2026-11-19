@@ -540,8 +540,9 @@ def generate_demo(
         except (GenerationError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             last_error = exc
             log.warning(
-                "demo proposal attempt %d failed: %s: %s",
+                "demo proposal attempt %d failed for %r: %s: %s",
                 attempt,
+                update_title,
                 type(exc).__name__,
                 str(exc)[:600],
             )
@@ -562,8 +563,10 @@ def generate_demo(
 _LAB_ACTION_PREFIXES = (
     "add ",
     "apply ",
+    "ask ",
     "assign ",
     "authenticate ",
+    "browse ",
     "build ",
     "capture ",
     "choose ",
@@ -579,21 +582,33 @@ _LAB_ACTION_PREFIXES = (
     "enable ",
     "enter ",
     "execute ",
+    "expand ",
     "expose ",
+    "fill ",
+    "filter ",
+    "from ",
     "go to ",
+    "give ",
     "grant ",
     "import ",
     "install ",
     "in ",
     "initialize ",
+    "keep ",
     "launch ",
+    "leave ",
+    "navigate ",
     "on ",
     "open ",
     "paste ",
+    "pick ",
+    "populate ",
     "prepare ",
+    "provide ",
     "provision ",
     "register ",
     "replace ",
+    "retain ",
     "run ",
     "save ",
     "search ",
@@ -601,11 +616,16 @@ _LAB_ACTION_PREFIXES = (
     "send ",
     "set ",
     "sign in ",
+    "specify ",
     "start ",
     "submit ",
     "switch ",
+    "toggle ",
+    "turn ",
     "type ",
+    "under ",
     "upload ",
+    "use ",
     "write ",
     "wait ",
 )
@@ -669,17 +689,64 @@ _NAVIGATION_SIGNALS = (
     " then ",
 )
 _UI_ACTION_SIGNALS = (
+    " add ",
+    " apply ",
+    " ask ",
+    " browse ",
     " choose ",
     " click ",
+    " configure ",
+    " copy ",
+    " create ",
+    " enable ",
     " enter ",
+    " expand ",
+    " fill ",
+    " filter ",
+    " go to ",
+    " keep ",
+    " leave ",
+    " navigate ",
     " open ",
     " paste ",
+    " pick ",
+    " populate ",
+    " provide ",
+    " retain ",
+    " save ",
     " search ",
     " select ",
     " set ",
+    " specify ",
+    " start ",
     " switch ",
+    " toggle ",
+    " turn ",
     " type ",
+    " under ",
     " upload ",
+)
+# A step that hands its detail to another section is not self-contained, however it is worded.
+# Merely sequencing a step after a prerequisite check, or naming a value placeholder that the
+# prerequisites explain, is fine. Deferring *how* to do the step is not.
+_DEFERRAL_PHRASES = (
+    "administrator-approved",
+    "approved procedure",
+    "must be supplied",
+    "supplied sources do not",
+)
+_PROCEDURAL_DEFERRAL_RE = re.compile(
+    r"\bapproved\b[^.;]*\bprocedure\b"
+    r"|\b(?:procedure|controls?|action|path|flow)\b[^.;]*\b(?:established|resolved)\s+"
+    r"(?:in|during|at)\b"
+    r"|\b(?:established|resolved)\s+(?:in|during|at)\b[^.;]*\b(?:procedure|controls?)\b",
+    re.IGNORECASE,
+)
+_TERMINAL_COMMAND_RE = re.compile(
+    r"\b(?:terminal|shell|command prompt|command line|powershell|bash|cmd)\b[^.;]*"
+    r"\brun\s+`?(?!the\b|a\b|an\b|this\b|that\b|it\b|your\b|each\b|all\b)"
+    r"[a-z.\\][\w.\\@:/=<>-]*",
+    re.IGNORECASE,
 )
 _SHALLOW_BUILD_PHRASES = (
     "as documented",
@@ -843,6 +910,12 @@ def _is_detailed_build_step(step: str) -> bool:
         return True
     if any(phrase in folded for phrase in _SHALLOW_BUILD_PHRASES):
         return False
+    if any(phrase in folded for phrase in _DEFERRAL_PHRASES):
+        return False
+    if _PROCEDURAL_DEFERRAL_RE.search(clean):
+        return False
+    if _TERMINAL_COMMAND_RE.search(clean):
+        return True
     if (
         any(signal in folded for signal in _CONFIG_FILE_SIGNALS)
         and any(signal in folded for signal in _CONFIG_VALUE_SIGNALS)
@@ -869,11 +942,13 @@ def _is_detailed_build_step(step: str) -> bool:
         return True
     if clean.casefold().startswith(("open ", "sign in ")) and "https://" in folded:
         return True
+    if clean.casefold().startswith(("save ", "apply ")) and len(clean.split()) >= 2:
+        return True
     navigation_count = sum(signal in folded for signal in _NAVIGATION_SIGNALS)
     words = re.findall(r"[a-z0-9<>+_-]+", clean.casefold())
     has_ui_action = any(signal in folded for signal in _UI_ACTION_SIGNALS)
     has_named_control = re.search(
-        r"\b(?i:choose|click|enter|open|search|select|type)\s+"
+        r"\b(?i:choose|click|enter|open|search|select|type|expand|filter|browse)\s+"
         r"(?:the\s+)?[A-Z0-9+][^,.;]{1,80}",
         clean,
     ) is not None
@@ -896,12 +971,23 @@ def _is_detailed_build_step(step: str) -> bool:
         r"(?i:choose|enter|select|set|type)\s+\S+",
         clean,
     ) is not None
+    has_specific_token = (
+        re.search(r"(?<=[a-z0-9,)] )[A-Z][A-Za-z0-9]+", clean) is not None
+        or re.search(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Za-z]+\d[A-Za-z0-9]*\b", clean)
+        is not None
+        or re.search(r"\b[a-z0-9]+(?:\.[a-z0-9]+)+\b", clean, re.IGNORECASE) is not None
+        or re.search(
+            "[\"'\u201c\u2018][^\"'\u201d\u2019]{2,}[\"'\u201d\u2019]", clean
+        )
+        is not None
+    )
     has_ui_target = (
         has_placeholder
         or has_named_control
         or has_assignment
         or has_identifier_target
         or has_named_field_entry
+        or has_specific_token
         or re.search(
             r"\b(?:turn|toggle)\s+[^,.;]{1,80}\s+(?:off|on)\b",
             clean,
@@ -909,7 +995,11 @@ def _is_detailed_build_step(step: str) -> bool:
         )
         is not None
     )
-    if has_ui_action and has_ui_target and len(words) >= 3:
+    if has_ui_action and has_ui_target and len(words) >= 2:
+        return True
+    # A clear, self-contained portal action that names its target in full, e.g. "Select the
+    # lab subscription on the Basics tab of the creation form."
+    if has_ui_action and len(words) >= 8:
         return True
     return len(words) >= 8 and navigation_count >= 2
 
